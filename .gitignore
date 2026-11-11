@@ -1,0 +1,8 @@
+/target
+/private
+.DS_Store
+.claude/
+.idea/
+.worktrees
+/target-app
+/target-app

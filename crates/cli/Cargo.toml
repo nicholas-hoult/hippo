@@ -1,0 +1,24 @@
+[package]
+name = "hippo_cli"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lib]
+name = "hippo_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "hippo"
+path = "src/bin/hippo.rs"
+
+[[bin]]
+name = "hippo-server"
+path = "src/bin/server.rs"
+
+[dependencies]
+hippo_core = { path = "../core" }
+serde_json = "1"
+tiny_http = "0.12"
+ureq = { version = "2", features = ["json"] }
+clap = { version = "4", features = ["derive"] }

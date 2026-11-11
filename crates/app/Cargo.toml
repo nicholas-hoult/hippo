@@ -1,0 +1,11 @@
+[package]
+name = "hippo"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+description = "hippo 桌面客户端（GPUI）"
+
+[dependencies]
+gpui-kit = { git = "https://github.com/longbridge/gpui-kit", rev = "944803984cf0ba3111861d6e1aa9d6265c109ff9" }
+hippo_core = { path = "../core" }
+serde_json = "1"

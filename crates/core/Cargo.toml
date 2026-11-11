@@ -1,0 +1,16 @@
+[package]
+name = "hippo_core"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+description = "hippo 内核：hippo:// 上下文文件系统、向量索引、分层检索、会话与记忆"
+
+[dependencies]
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+regex = "1"
+sha2 = "0.10"
+ureq = { version = "2", features = ["json"] }
+
+[dev-dependencies]

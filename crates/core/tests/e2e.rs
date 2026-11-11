@@ -1,0 +1,211 @@
+//! 端到端：走 api::call，覆盖文件系统、资源导入、检索、会话记忆、多租户、打包。
+//! 这些行为任何一个坏了，用户在 CLI/GUI 上看到的就是：搜不到、目录摘要空、记忆没生成或越权可见。
+
+use serde_json::{Value, json};
+use std::sync::Arc;
+use hippo_core::config::Config;
+use hippo_core::{Ctx, Engine, Role, api};
+
+fn engine() -> Arc<Engine> {
+    Engine::in_memory(Config::offline_default()).unwrap()
+}
+
+fn call(e: &Arc<Engine>, c: &Ctx, op: &str, a: Value) -> Value {
+    api::call(e, c, op, &a).unwrap_or_else(|err| panic!("{op} 失败: {err}"))
+}
+
+fn tmpdir(tag: &str) -> std::path::PathBuf {
+    let d = std::env::temp_dir().join(format!("hippo-test-{tag}-{}", hippo_core::util::gen_id("")));
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn seed(e: &Arc<Engine>, c: &Ctx) {
+    let docs = [
+        ("deploy.md", "# 部署指南\n\n本文介绍如何用 Docker 部署向量数据库服务。\n\n## 步骤\n先构建镜像，再启动容器并挂载数据卷。\n"),
+        ("cooking.md", "# 红烧肉做法\n\n红烧肉需要五花肉、冰糖和酱油，小火慢炖一小时。\n"),
+        ("rust.md", "# Rust 所有权\n\nRust 通过所有权和借用检查在编译期保证内存安全。\n"),
+    ];
+    for (n, t) in docs {
+        call(e, c, "resources.add", json!({"text": t, "name": n, "parent": "hippo://resources/kb"}));
+    }
+}
+
+#[test]
+fn ingest_builds_layers_and_dirs() {
+    let (e, c) = (engine(), Ctx::local());
+    seed(&e, &c);
+    let abs = call(&e, &c, "content.abstract", json!({"uri": "hippo://resources/kb/deploy.md"}));
+    assert!(abs.as_str().unwrap().contains("部署指南"), "{abs}");
+    let dir_abs = call(&e, &c, "content.abstract", json!({"uri": "hippo://resources/kb"}));
+    assert!(dir_abs.as_str().unwrap().contains("deploy.md"), "目录 L0 应汇总子项: {dir_abs}");
+    let ov = call(&e, &c, "content.overview", json!({"uri": "hippo://resources/kb"}));
+    assert!(ov.as_str().unwrap().contains("cooking.md"));
+    let ls = call(&e, &c, "fs.ls", json!({"uri": "hippo://resources/kb"}));
+    assert_eq!(ls.as_array().unwrap().len(), 3);
+    let alias = call(&e, &c, "content.read", json!({"uri": "hippo://resources/kb/.abstract.md"}));
+    assert_eq!(alias, dir_abs);
+}
+
+#[test]
+fn find_hierarchical_returns_relevant_first() {
+    let (e, c) = (engine(), Ctx::local());
+    seed(&e, &c);
+    let r = call(&e, &c, "search.find", json!({"query": "怎么部署向量数据库", "limit": 3}));
+    let top = &r["resources"][0];
+    assert_eq!(top["uri"], "hippo://resources/kb/deploy.md", "{r}");
+    let r2 = call(&e, &c, "search.find", json!({"query": "红烧肉怎么做", "target_uri": "hippo://resources/kb"}));
+    assert_eq!(r2["resources"][0]["uri"], "hippo://resources/kb/cooking.md", "{r2}");
+    // 范围限制：目标目录之外的不出现
+    call(&e, &c, "resources.add", json!({"text": "# 部署清单\n\n另一个部署文档", "name": "other.md", "parent": "hippo://resources/other"}));
+    let r3 = call(&e, &c, "search.find", json!({"query": "部署", "target_uri": "hippo://resources/kb"}));
+    assert!(r3["resources"].as_array().unwrap().iter().all(|h| h["uri"].as_str().unwrap().starts_with("hippo://resources/kb")));
+}
+
+#[test]
+fn fs_ops_grep_glob_mv_rm() {
+    let (e, c) = (engine(), Ctx::local());
+    seed(&e, &c);
+    let g = call(&e, &c, "search.grep", json!({"uri": "hippo://resources", "pattern": "Docker"}));
+    assert_eq!(g.as_array().unwrap().len(), 1);
+    let gl = call(&e, &c, "search.glob", json!({"uri": "hippo://resources", "pattern": "**/*.md"}));
+    assert_eq!(gl.as_array().unwrap().len(), 3);
+    call(&e, &c, "fs.mv", json!({"from_uri": "hippo://resources/kb", "to_uri": "hippo://resources/docs"}));
+    let r = call(&e, &c, "search.find", json!({"query": "Rust 所有权 借用"}));
+    assert_eq!(r["resources"][0]["uri"], "hippo://resources/docs/rust.md", "mv 后向量 URI 应同步: {r}");
+    assert!(api::call(&e, &c, "fs.rm", &json!({"uri": "hippo://resources/docs"})).is_err(), "非空目录需 recursive");
+    call(&e, &c, "fs.rm", json!({"uri": "hippo://resources/docs", "recursive": true}));
+    let r = call(&e, &c, "search.find", json!({"query": "Rust 所有权"}));
+    assert_eq!(r["total"], 0, "删除后不应再被检索到: {r}");
+}
+
+#[test]
+fn directory_import_and_url_free_path() {
+    let (e, c) = (engine(), Ctx::local());
+    let d = tmpdir("dir");
+    std::fs::create_dir_all(d.join("sub")).unwrap();
+    std::fs::create_dir_all(d.join("node_modules")).unwrap();
+    std::fs::write(d.join("a.md"), "# 项目 A\n\n这是项目 A 的说明文档。").unwrap();
+    std::fs::write(d.join("sub/b.txt"), "子目录里的备忘录内容在这里。").unwrap();
+    std::fs::write(d.join("node_modules/x.js"), "skip me").unwrap();
+    std::fs::write(d.join("bin.dat"), [0u8, 1, 2]).unwrap();
+    let r = call(&e, &c, "resources.add", json!({"path": d.to_string_lossy(), "name": "proj"}));
+    assert_eq!(r["files"], 2, "{r}");
+    let tree = call(&e, &c, "fs.tree", json!({"uri": "hippo://resources/proj"}));
+    let uris: Vec<&str> = tree.as_array().unwrap().iter().map(|n| n["uri"].as_str().unwrap()).collect();
+    assert!(uris.contains(&"hippo://resources/proj/sub/b.txt") && !uris.iter().any(|u| u.contains("node_modules")));
+    // 重名自动加后缀
+    let r2 = call(&e, &c, "resources.add", json!({"path": d.to_string_lossy(), "name": "proj"}));
+    assert_eq!(r2["root_uri"], "hippo://resources/proj_1");
+    std::fs::remove_dir_all(d).unwrap();
+}
+
+#[test]
+fn session_commit_extracts_and_dedupes_memories() {
+    let (e, c) = (engine(), Ctx::local());
+    let sid = call(&e, &c, "sessions.create", json!({}))["session_id"].as_str().unwrap().to_string();
+    call(&e, &c, "sessions.add_message", json!({"session_id": sid, "role": "user", "content": "我叫张三。我喜欢用 Rust 写后端服务。我们的项目叫 Atlas。"}));
+    call(&e, &c, "sessions.add_message", json!({"session_id": sid, "role": "assistant", "content": "好的，记住了。"}));
+    let r = call(&e, &c, "sessions.commit", json!({"session_id": sid, "wait": true}));
+    assert_eq!(r["status"], "committed");
+    let m = &r["memories_extracted"];
+    assert!(m["profile"]["created"].as_u64().unwrap() >= 1 && m["preferences"]["created"].as_u64().unwrap() >= 1 && m["entities"]["created"].as_u64().unwrap() >= 1, "{m}");
+    let prof = call(&e, &c, "content.read", json!({"uri": "hippo://user/default/memories/profile.md"}));
+    assert!(prof.as_str().unwrap().contains("张三"));
+    // 找得到记忆
+    let f = call(&e, &c, "search.find", json!({"query": "用户喜欢什么语言写后端", "context_type": "memory"}));
+    assert!(f["memories"].as_array().unwrap().iter().any(|h| h["uri"].as_str().unwrap().contains("preferences")), "{f}");
+    // 同样内容再提交 → 合并不新增
+    call(&e, &c, "sessions.add_message", json!({"session_id": sid, "role": "user", "content": "我喜欢用 Rust 写后端服务。"}));
+    let r2 = call(&e, &c, "sessions.commit", json!({"session_id": sid, "wait": true}));
+    assert_eq!(r2["memories_extracted"]["preferences"]["created"], 0, "{r2}");
+    let files = call(&e, &c, "fs.ls", json!({"uri": "hippo://user/default/memories/preferences"}));
+    assert_eq!(files.as_array().unwrap().len(), 1);
+    // 归档存在，当前消息清空
+    let g = call(&e, &c, "sessions.get", json!({"session_id": sid}));
+    assert_eq!(g["message_count"], 0);
+    assert_eq!(g["commit_count"], 2);
+    // 异步路径
+    call(&e, &c, "sessions.add_message", json!({"session_id": sid, "role": "user", "content": "昨天我们决定发布 2.0 版本。"}));
+    let r3 = call(&e, &c, "sessions.commit", json!({"session_id": sid}));
+    let tid = r3["task_id"].as_str().unwrap().to_string();
+    assert!(e.wait_tasks(10));
+    assert_eq!(call(&e, &c, "tasks.get", json!({"task_id": tid}))["status"], "done");
+}
+
+#[test]
+fn search_uses_session_context() {
+    let (e, c) = (engine(), Ctx::local());
+    seed(&e, &c);
+    let sid = call(&e, &c, "sessions.create", json!({}))["session_id"].as_str().unwrap().to_string();
+    call(&e, &c, "sessions.add_message", json!({"session_id": sid, "role": "user", "content": "我在研究 Docker 部署向量数据库"}));
+    let r = call(&e, &c, "search.search", json!({"query": "具体步骤是什么", "session_id": sid, "limit": 3}));
+    assert_eq!(r["resources"][0]["uri"], "hippo://resources/kb/deploy.md", "{r}");
+    assert!(r["query_plan"].as_array().unwrap().len() >= 2);
+}
+
+#[test]
+fn tenancy_isolation() {
+    let e = engine();
+    let root = Ctx::local();
+    let created = call(&e, &root, "admin.create_account", json!({"account": "acme", "admin_user": "alice"}));
+    assert!(created["user_key"].as_str().unwrap().starts_with("ovk_"));
+    let bob_key = call(&e, &Ctx { account: "acme".into(), user: "alice".into(), agent: "default".into(), role: Role::Admin }, "admin.register_user", json!({"user": "bob"}))["user_key"].as_str().unwrap().to_string();
+    let alice = e.tenants.authenticate(created["user_key"].as_str().unwrap()).unwrap();
+    let bob = e.tenants.authenticate(&bob_key).unwrap();
+    call(&e, &alice, "content.write", json!({"uri": "hippo://user/alice/memories/preferences/x.md", "content": "alice 的私密偏好"}));
+    assert_eq!(api::call(&e, &bob, "content.read", &json!({"uri": "hippo://user/alice/memories/preferences/x.md"})).unwrap_err().code, "PERMISSION_DENIED");
+    let f = call(&e, &bob, "search.find", json!({"query": "alice 私密偏好"}));
+    assert_eq!(f["total"], 0, "bob 不应检索到 alice 的记忆: {f}");
+    assert!(api::call(&e, &bob, "admin.register_user", &json!({"user": "eve"})).is_err());
+    // 不同 account 数据隔离
+    assert_eq!(call(&e, &root, "fs.ls", json!({"uri": "hippo://user"})).as_array().unwrap().len(), 0);
+    // 用户能写共享资源
+    call(&e, &bob, "resources.add", json!({"text": "# 共享\n\nbob 共享的文档内容", "name": "s.md"}));
+    assert_eq!(call(&e, &alice, "search.find", json!({"query": "bob 共享的文档"}))["resources"][0]["uri"], "hippo://resources/s.md");
+}
+
+#[test]
+fn pack_roundtrip_and_relations_and_skills() {
+    let (e, c) = (engine(), Ctx::local());
+    seed(&e, &c);
+    call(&e, &c, "relations.link", json!({"from_uri": "hippo://resources/kb/deploy.md", "to_uris": ["hippo://resources/kb/rust.md"], "reason": "相关"}));
+    let rel = call(&e, &c, "relations.list", json!({"uri": "hippo://resources/kb/deploy.md"}));
+    assert_eq!(rel[0]["uri"], "hippo://resources/kb/rust.md");
+    let f = tmpdir("pack").join("kb");
+    let out = call(&e, &c, "pack.export", json!({"uri": "hippo://resources/kb", "to": f.to_string_lossy()}));
+    let e2 = engine();
+    let r = call(&e2, &c, "pack.import", json!({"file_path": out["file"], "parent": "hippo://resources/imported"}));
+    assert_eq!(r["files"], 3);
+    let hit = call(&e2, &c, "search.find", json!({"query": "红烧肉 冰糖"}));
+    assert_eq!(hit["resources"][0]["uri"], "hippo://resources/imported/kb/cooking.md");
+    let rel2 = call(&e2, &c, "relations.list", json!({"uri": "hippo://resources/imported/kb/deploy.md"}));
+    assert_eq!(rel2.as_array().unwrap().len(), 1, "{rel2}");
+    // 技能
+    let s = call(&e, &c, "skills.add", json!({"data": "---\nname: pdf-tool\ndescription: 提取和合并 PDF 文件的技能\n---\n# PDF 工具\n用法略"}));
+    assert_eq!(s["uri"], "hippo://agent/default/skills/pdf-tool");
+    let f = call(&e, &c, "search.find", json!({"query": "合并 PDF", "context_type": "skill"}));
+    assert_eq!(f["skills"][0]["uri"], "hippo://agent/default/skills/pdf-tool/SKILL.md", "{f}");
+}
+
+#[test]
+fn persistence_survives_reopen() {
+    let dir = tmpdir("persist");
+    let mut cfg = Config::offline_default();
+    cfg.storage.workspace = dir.to_string_lossy().into_owned();
+    let c = Ctx::local();
+    {
+        let e = Engine::open(cfg.clone()).unwrap();
+        seed(&e, &c);
+    }
+    let e = Engine::open(cfg.clone()).unwrap();
+    let r = call(&e, &c, "search.find", json!({"query": "Docker 部署"}));
+    assert_eq!(r["resources"][0]["uri"], "hippo://resources/kb/deploy.md");
+    // 换 embedding 维度 → 自动重建索引，仍可检索
+    drop(e);
+    cfg.embedding.dimension = 256;
+    let e = Engine::open(cfg).unwrap();
+    let r = call(&e, &c, "search.find", json!({"query": "Docker 部署"}));
+    assert_eq!(r["resources"][0]["uri"], "hippo://resources/kb/deploy.md", "{r}");
+    std::fs::remove_dir_all(dir).unwrap();
+}

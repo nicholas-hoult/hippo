@@ -1,0 +1,153 @@
+//! 配置：`~/.hippo/hippo.conf`（服务/内核）与 `ovcli.conf`（CLI 客户端）。
+//! 环境变量 `HIPPO_HOME` 可改配置目录（测试用）。
+
+use crate::error::Result;
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+pub fn home_dir() -> PathBuf {
+    if let Ok(h) = std::env::var("HIPPO_HOME") {
+        return PathBuf::from(h);
+    }
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+    PathBuf::from(home).join(".hippo")
+}
+
+pub fn expand(p: &str) -> PathBuf {
+    if let Some(rest) = p.strip_prefix("~/") {
+        let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+        return PathBuf::from(home).join(rest);
+    }
+    PathBuf::from(p)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StorageConf {
+    pub workspace: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+#[derive(Default)]
+pub struct ModelConf {
+    /// embedding: hash | openai（OpenAI 兼容：OpenAI / Ollama / 火山 Ark ...）；vlm: 空 | openai
+    pub provider: String,
+    pub model: String,
+    pub api_base: String,
+    pub api_key: String,
+    pub dimension: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ServerConf {
+    pub host: String,
+    pub port: u16,
+    /// 为空表示不鉴权（仅限本机开发）
+    pub root_api_key: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RetrievalConf {
+    /// 分数传播系数：score = alpha*子分 + (1-alpha)*父分
+    pub alpha: f32,
+    /// BM25 混合权重，0 关闭
+    pub hybrid_weight: f32,
+    pub score_threshold: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct Config {
+    pub storage: StorageConf,
+    pub embedding: ModelConf,
+    pub vlm: ModelConf,
+    pub server: ServerConf,
+    pub retrieval: RetrievalConf,
+}
+
+impl Default for StorageConf {
+    fn default() -> Self {
+        Self { workspace: home_dir().join("data").to_string_lossy().into_owned() }
+    }
+}
+impl Default for ServerConf {
+    fn default() -> Self {
+        Self { host: "127.0.0.1".into(), port: 1933, root_api_key: String::new() }
+    }
+}
+impl Default for RetrievalConf {
+    fn default() -> Self {
+        Self { alpha: 0.5, hybrid_weight: 0.25, score_threshold: 0.0 }
+    }
+}
+
+impl Config {
+    /// 内置默认：离线 hash embedding，无 VLM
+    pub fn offline_default() -> Self {
+        Config { embedding: ModelConf { provider: "hash".into(), dimension: 512, ..Default::default() }, ..Default::default() }
+    }
+
+    pub fn path() -> PathBuf {
+        home_dir().join("hippo.conf")
+    }
+
+    pub fn load() -> Result<Self> {
+        match std::fs::read_to_string(Self::path()) {
+            Ok(s) => {
+                let mut c: Config = serde_json::from_str(&s)?;
+                if c.embedding.provider.is_empty() {
+                    c.embedding.provider = "hash".into();
+                }
+                if c.embedding.dimension == 0 && c.embedding.provider == "hash" {
+                    c.embedding.dimension = 512;
+                }
+                Ok(c)
+            }
+            Err(_) => Ok(Self::offline_default()),
+        }
+    }
+
+    pub fn save(&self) -> Result<()> {
+        let p = Self::path();
+        if let Some(d) = p.parent() {
+            std::fs::create_dir_all(d)?;
+        }
+        std::fs::write(p, serde_json::to_string_pretty(self)?)?;
+        Ok(())
+    }
+
+    pub fn workspace(&self) -> PathBuf {
+        expand(&self.storage.workspace)
+    }
+}
+
+/// CLI 客户端配置
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct CliConfig {
+    pub url: String,
+    pub api_key: String,
+    pub account: String,
+    pub user: String,
+    pub agent: String,
+}
+
+impl CliConfig {
+    pub fn path() -> PathBuf {
+        home_dir().join("ovcli.conf")
+    }
+    pub fn load() -> Self {
+        std::fs::read_to_string(Self::path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+    }
+    pub fn save(&self) -> Result<()> {
+        let p = Self::path();
+        if let Some(d) = p.parent() {
+            std::fs::create_dir_all(d)?;
+        }
+        std::fs::write(p, serde_json::to_string_pretty(self)?)?;
+        Ok(())
+    }
+}
