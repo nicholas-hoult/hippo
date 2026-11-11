@@ -255,6 +255,26 @@ impl Workbench {
         }
     }
 
+    /// 自绘标题条：窗口用了透明标题栏，红绿灯浮在它上面；这里放标题和当前数据目录，可拖拽移动窗口
+    fn render_titlebar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = cx.theme().clone();
+        let ws = hippo_core::config::Config::load().map(|c| c.workspace().display().to_string()).unwrap_or_default();
+        let ws = ws.replace(&std::env::var("HOME").unwrap_or_default(), "~");
+        h_flex()
+            .h(px(38.))
+            .w_full()
+            .flex_shrink_0()
+            .items_center()
+            .justify_center()
+            .gap_2()
+            .bg(t.title_bar)
+            .border_b_1()
+            .border_color(t.title_bar_border)
+            .window_control_area(WindowControlArea::Drag)
+            .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(t.foreground.opacity(0.85)).child("hippo"))
+            .child(div().text_size(px(11.)).font_family(t.mono_font_family.clone()).text_color(t.muted_foreground).child(ws))
+    }
+
     fn render_tab_bar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let accent = crate::theme::accent(theme.mode.is_dark());
@@ -304,33 +324,69 @@ impl Workbench {
 
     fn render_welcome(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
-        let items: [(IconName, &str, &str); 4] = [(IconName::Search, "检索", "cmd-k · find / search / grep / glob"), (IconName::MessageSquare, "会话", "消息、commit、记忆提取"), (IconName::Brain, "记忆", "按类别浏览，提取预览"), (IconName::Activity, "状态", "索引、任务、导出导入、配置")];
+        let accent = crate::theme::accent(theme.mode.is_dark());
+        let st = self.status.clone().unwrap_or(Value::Null);
+        let stat = |label: &str, key: &str| {
+            v_flex()
+                .gap_0p5()
+                .child(div().text_size(px(20.)).font_weight(FontWeight::SEMIBOLD).font_family(theme.mono_font_family.clone()).child(st[key].as_i64().map(|n| n.to_string()).unwrap_or_else(|| "-".into())))
+                .child(div().text_size(px(11.)).text_color(theme.muted_foreground).child(label.to_string()))
+        };
+        let items: [(IconName, &str, &str); 4] = [
+            (IconName::Search, "检索", "find 目录递归检索 · search 会话感知 · grep · glob"),
+            (IconName::MessageSquare, "会话", "追加消息，commit 后归档并提取长期记忆"),
+            (IconName::Brain, "记忆", "profile / preferences / entities / events / cases / patterns"),
+            (IconName::Activity, "状态", "索引、后台任务、.hippopack 导出导入、配置"),
+        ];
         v_flex()
             .size_full()
-            .p_6()
-            .gap_1()
-            .child(div().text_sm().text_color(theme.muted_foreground).pb_2().child("在左侧树中点击节点查看 L0 / L1 / L2，或从这里开始"))
-            .children(items.into_iter().enumerate().map(|(i, (icon, title, hint))| {
+            .px_8()
+            .py_8()
+            .gap_6()
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(div().text_size(px(22.)).font_weight(FontWeight::SEMIBOLD).child("上下文数据库"))
+                    .child(div().text_size(px(13.)).text_color(theme.muted_foreground).child("一棵 hippo:// 文件树，每个节点有 L0 摘要、L1 概览、L2 正文。从左侧点开节点，或从下面开始。")),
+            )
+            .child(
                 h_flex()
-                    .id(("welcome", i))
-                    .w(px(420.))
-                    .h(px(36.))
-                    .px_3()
-                    .gap_3()
-                    .items_center()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .hover(|s| s.bg(theme.accent))
-                    .child(Icon::new(icon).size_4().text_color(theme.muted_foreground))
-                    .child(div().w(px(60.)).text_sm().font_weight(FontWeight::MEDIUM).child(title))
-                    .child(div().text_xs().text_color(theme.muted_foreground).child(hint))
-                    .on_click(cx.listener(move |this, _, w, cx| match i {
-                        0 => this.open_search(w, cx),
-                        1 => this.open_sessions(w, cx),
-                        2 => this.open_memory(w, cx),
-                        _ => this.open_admin(w, cx),
-                    }))
-            }))
+                    .gap_8()
+                    .px_4()
+                    .py_3()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.sidebar)
+                    .child(stat("文件", "files"))
+                    .child(stat("目录", "dirs"))
+                    .child(stat("向量", "vectors"))
+                    .child(stat("记忆", "memories"))
+                    .child(stat("关联", "relations")),
+            )
+            .child(
+                div().grid().grid_cols(2).gap_3().max_w(px(760.)).children(items.into_iter().enumerate().map(|(i, (icon, title, hint))| {
+                    h_flex()
+                        .id(("welcome", i))
+                        .gap_3()
+                        .p_3()
+                        .items_center()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(theme.border)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme.list_hover).border_color(accent.opacity(0.5)))
+                        .child(div().size(px(36.)).flex_shrink_0().flex().items_center().justify_center().rounded(px(8.)).bg(accent.opacity(0.12)).child(Icon::new(icon).size_4().text_color(accent)))
+                        .child(v_flex().gap_0p5().min_w_0().child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child(title)).child(div().text_size(px(11.)).text_color(theme.muted_foreground).child(hint)))
+                        .on_click(cx.listener(move |this, _, w, cx| match i {
+                            0 => this.open_search(w, cx),
+                            1 => this.open_sessions(w, cx),
+                            2 => this.open_memory(w, cx),
+                            _ => this.open_admin(w, cx),
+                        }))
+                })),
+            )
+            .child(div().text_size(px(11.)).text_color(theme.muted_foreground).child("快捷键：cmd-k 检索 · cmd-r 刷新目录树 · cmd-w 关闭标签"))
             .into_any_element()
     }
 
@@ -459,6 +515,7 @@ impl Render for Workbench {
             .child(
                 v_flex()
                     .size_full()
+                    .child(self.render_titlebar(cx))
                     .child(
                         div().flex_1().min_h_0().w_full().child(
                             h_resizable("main")

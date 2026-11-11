@@ -34,7 +34,7 @@ pub fn empty(text: impl Into<SharedString>, cx: &App) -> Div {
 /// 模态弹层：半透明遮罩 + 居中面板
 pub fn overlay(width: f32, body: impl IntoElement, cx: &App) -> Div {
     let theme = cx.theme();
-    div().absolute().size_full().top_0().left_0().bg(gpui_kit::black().opacity(0.45)).flex().justify_center().pt(px(80.)).child(
+    div().absolute().size_full().top_0().left_0().bg(gpui_kit::black().opacity(0.5)).flex().justify_center().items_start().pt(px(90.)).child(
         div()
             .id("modal")
             .occlude()
@@ -83,14 +83,16 @@ pub fn level_chip(level: u8, cx: &App) -> Div {
 }
 
 /// 分数条：小型水平进度条 + 数值
-pub fn score_bar(score: f32, cx: &App) -> Div {
+/// `max` 是当前结果里的最高分：条长按相对值画，哈希向量的绝对分数很低，直接画会看不见
+pub fn score_bar(score: f32, max: f32, cx: &App) -> Div {
     let t = cx.theme();
-    let w = 40.0;
+    let w = 30.0;
     h_flex()
         .gap_1p5()
         .items_center()
-        .child(div().w(px(w)).h(px(4.)).rounded_full().bg(t.border).child(div().h_full().w(px(w * score.clamp(0.0, 1.0))).rounded_full().bg(theme::accent(dark(cx)))))
-        .child(div().text_size(px(11.)).font_family(t.mono_font_family.clone()).child(format!("{score:.3}")))
+        .flex_shrink_0()
+        .child(div().w(px(w)).h(px(4.)).rounded_full().bg(t.muted_foreground.opacity(0.25)).child(div().h_full().w(px(w * if max > 0.0 { (score / max).clamp(0.0, 1.0) } else { 0.0 })).rounded_full().bg(theme::accent(dark(cx)))).flex_shrink_0())
+        .child(div().text_size(px(11.)).font_family(t.mono_font_family.clone()).child(format!("{score:.2}")))
 }
 
 /// URI 分段着色：前缀弱化，末段高亮；等宽字体，单行截断
@@ -118,7 +120,7 @@ pub fn empty_state(icon: IconName, title: &str, hint: &str, cx: &App) -> Div {
         .justify_center()
         .gap_2()
         .p_6()
-        .child(div().p_3().rounded(px(8.)).bg(t.muted.opacity(0.5)).child(Icon::new(icon).size_5().text_color(t.muted_foreground)))
+        .child(div().size(px(44.)).flex().items_center().justify_center().rounded(px(10.)).bg(theme::accent(dark(cx)).opacity(0.12)).child(Icon::new(icon).size_5().text_color(theme::accent(dark(cx)))))
         .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).child(title.to_string()))
         .child(div().text_xs().text_color(t.muted_foreground).max_w(px(320.)).text_center().child(hint.to_string()))
 }

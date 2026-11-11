@@ -48,18 +48,29 @@ pub struct Parsed {
 }
 
 /// find / search 结果：memories + resources + skills 合并后按分数降序
+/// 匹配原因的短标签（列宽有限，英文原文太长会被截断）
+fn reason_label(r: &str) -> String {
+    match r {
+        "global" => "全局命中",
+        "hierarchical" => "目录下钻",
+        "global+hierarchical" => "全局+下钻",
+        other => other,
+    }
+    .to_string()
+}
+
 pub fn parse_find(v: &Value) -> Parsed {
     let mut hits: Vec<&Value> = ["memories", "resources", "skills"].iter().filter_map(|k| v.get(*k).and_then(|x| x.as_array())).flatten().collect();
     hits.sort_by(|a, b| b["score"].as_f64().unwrap_or(0.0).partial_cmp(&a["score"].as_f64().unwrap_or(0.0)).unwrap_or(std::cmp::Ordering::Equal));
-    let mut p = Parsed { columns: vec![("分数", 70.), ("层级", 56.), ("类型", 80.), ("URI", 300.), ("摘要 / 片段", 380.), ("匹配原因", 160.)], ..Default::default() };
+    let mut p = Parsed { columns: vec![("分数", 92.), ("层级", 56.), ("类型", 84.), ("URI", 340.), ("摘要 / 片段", 320.), ("匹配原因", 140.)], ..Default::default() };
     for h in hits {
         let snippet = if jstr(h, "snippet").is_empty() { jstr(h, "abstract") } else { jstr(h, "snippet") };
         let level = h["level"].as_u64().unwrap_or(0);
         let kind = if h["is_dir"].as_bool().unwrap_or(false) { format!("{}/目录", jstr(h, "context_type")) } else { jstr(h, "context_type") };
-        p.rows.push(vec![format!("{:.3}", h["score"].as_f64().unwrap_or(0.0)), format!("L{level}"), kind, jstr(h, "uri"), one_line(&snippet, 160), jstr(h, "match_reason")]);
+        p.rows.push(vec![format!("{:.3}", h["score"].as_f64().unwrap_or(0.0)), format!("L{level}"), kind, jstr(h, "uri"), one_line(&snippet, 160), reason_label(&jstr(h, "match_reason"))]);
         p.uris.push(jstr(h, "uri"));
     }
-    p.plan = v.get("query_plan").and_then(|x| x.as_array()).map(|a| a.iter().map(|x| x.to_string()).collect()).unwrap_or_default();
+    p.plan = v.get("query_plan").and_then(|x| x.as_array()).map(|a| a.iter().map(|x| x["query"].as_str().map(String::from).unwrap_or_else(|| x.to_string())).collect()).unwrap_or_default();
     p
 }
 
@@ -86,15 +97,17 @@ pub struct ResultDelegate {
     rows: Vec<Vec<String>>,
     pub uris: Vec<String>,
     empty: SharedString,
+    max_score: f32,
 }
 
 impl ResultDelegate {
     fn new() -> Self {
-        Self { columns: vec![], rows: vec![], uris: vec![], empty: "输入查询后回车或点击运行".into() }
+        Self { columns: vec![], rows: vec![], uris: vec![], empty: "输入查询后回车或点击运行".into(), max_score: 0.0 }
     }
 
     fn load(&mut self, p: Parsed, empty: &str) {
         self.columns = p.columns.iter().enumerate().map(|(i, (name, w))| Column::new(format!("c{i}"), *name).width(px(*w)).resizable(true)).collect();
+        self.max_score = p.rows.iter().filter_map(|r| r.first().and_then(|x| x.parse::<f32>().ok())).fold(0.0, f32::max);
         self.rows = p.rows;
         self.uris = p.uris;
         self.empty = empty.to_string().into();
@@ -116,7 +129,7 @@ impl TableDelegate for ResultDelegate {
         let name = self.columns.get(col_ix).map(|c| c.name.to_string()).unwrap_or_default();
         let cell = div().size_full().flex().items_center().overflow_hidden().whitespace_nowrap();
         match name.as_str() {
-            "分数" => cell.child(ui::score_bar(text.parse().unwrap_or(0.0), cx)),
+            "分数" => cell.child(ui::score_bar(text.parse().unwrap_or(0.0), self.max_score, cx)),
             "层级" => cell.child(ui::level_chip(text.trim_start_matches('L').parse().unwrap_or(0), cx)),
             "URI" => cell.child(ui::uri_text(&text, cx)),
             "类型" | "匹配原因" | "行" => cell.text_color(cx.theme().muted_foreground).child(text),
@@ -357,7 +370,7 @@ impl Workbench {
                     .text_xs()
                     .text_color(theme.muted_foreground)
                     .child(if status.is_empty() { "点击结果行在查看器中打开".to_string() } else { status })
-                    .when(!plan.is_empty(), |d| d.child(div().truncate().font_family(theme.mono_font_family.clone()).child(format!("query_plan: {}", plan.join(" ")))))
+                    .when(!plan.is_empty(), |d| d.child(div().truncate().font_family(theme.mono_font_family.clone()).child(format!("查询规划：{}", plan.join("  ·  ")))))
                     .into_any_element(),
             )
             .into_any_element()

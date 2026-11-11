@@ -6982,6 +6982,7 @@ name = "hippo"
 version = "0.1.0"
 dependencies = [
  "gpui-kit",
+ "raw-window-handle",
  "serde_json",
  "hippo_core",
 ]

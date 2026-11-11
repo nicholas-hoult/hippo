@@ -121,6 +121,7 @@ impl Workbench {
                 if let Some(m) = self.memory_mut() {
                     let text = match res {
                         Ok(v) => v.as_str().unwrap_or("").to_string(),
+                        Err(e) if e.contains("NOT_FOUND") => "这里还没有记忆。\n\n提交会话（commit）后，系统会把长期记忆写到这个位置。".to_string(),
                         Err(e) => format!("读取失败：{e}"),
                     };
                     m.open = Some(uri);
