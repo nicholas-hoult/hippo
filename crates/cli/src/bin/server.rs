@@ -133,10 +133,10 @@ fn main() {
             println!("配置已存在: {}", p.display());
             return;
         }
-        let mut c = Config::offline_default();
+        let mut c = Config::recommended();
         c.server.root_api_key = hippo_core::util::random_hex(16);
         c.save().expect("写配置失败");
-        println!("已生成 {}\nroot_api_key = {}\n默认使用离线 hash embedding；要语义检索请在 embedding 段配置 openai 兼容模型。", p.display(), c.server.root_api_key);
+        println!("已生成 {}\nroot_api_key = {}\n默认使用内置本地模型 bge-small-zh（首次使用联网下载约 100MB 到配置目录 models/）；也可在 embedding 段改成 hash（离线）或 openai 兼容服务。", p.display(), c.server.root_api_key);
         return;
     }
     let mut cfg = Config::load().expect("读取配置失败");

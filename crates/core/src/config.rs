@@ -85,9 +85,19 @@ impl Default for RetrievalConf {
 }
 
 impl Config {
-    /// 内置默认：离线 hash embedding，无 VLM
+    /// 离线 hash embedding，无 VLM（测试与无本地模型的构建使用）
     pub fn offline_default() -> Self {
         Config { embedding: ModelConf { provider: "hash".into(), dimension: 512, ..Default::default() }, ..Default::default() }
+    }
+
+    /// 运行时默认：带本地模型的构建用 local（bge-small-zh，512 维），否则退回 hash。
+    /// 测试请用 `offline_default`，避免联网下载模型。
+    pub fn recommended() -> Self {
+        if cfg!(feature = "local-embed") {
+            Config { embedding: ModelConf { provider: "local".into(), dimension: 512, ..Default::default() }, ..Default::default() }
+        } else {
+            Self::offline_default()
+        }
     }
 
     pub fn path() -> PathBuf {
@@ -99,14 +109,14 @@ impl Config {
             Ok(s) => {
                 let mut c: Config = serde_json::from_str(&s)?;
                 if c.embedding.provider.is_empty() {
-                    c.embedding.provider = "hash".into();
+                    c.embedding = Self::recommended().embedding;
                 }
-                if c.embedding.dimension == 0 && c.embedding.provider == "hash" {
+                if c.embedding.dimension == 0 && matches!(c.embedding.provider.as_str(), "hash" | "local") {
                     c.embedding.dimension = 512;
                 }
                 Ok(c)
             }
-            Err(_) => Ok(Self::offline_default()),
+            Err(_) => Ok(Self::recommended()),
         }
     }
 
@@ -149,5 +159,23 @@ impl CliConfig {
         }
         std::fs::write(p, serde_json::to_string_pretty(self)?)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 没有配置文件 / provider 留空时，默认应是本地语义模型而不是 hash
+    #[test]
+    fn recommended_defaults_to_local_model() {
+        let c = Config::recommended();
+        assert_eq!(c.embedding.provider, if cfg!(feature = "local-embed") { "local" } else { "hash" });
+        assert_eq!(c.embedding.dimension, 512);
+    }
+
+    #[test]
+    fn offline_default_stays_hash() {
+        assert_eq!(Config::offline_default().embedding.provider, "hash");
     }
 }
