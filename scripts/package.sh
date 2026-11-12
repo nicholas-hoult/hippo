@@ -10,6 +10,7 @@ for b in hippo-app hippo hippo-server; do [ -x "$T/$b" ] || { echo "缺少 $T/$b
 rm -rf dist && mkdir -p dist/Hippo.app/Contents/{MacOS,Resources} dist/bin
 cp "$T/hippo-app" dist/Hippo.app/Contents/MacOS/hippo-app
 cp "$T/hippo" "$T/hippo-server" dist/bin/
+cp assets/Hippo.icns dist/Hippo.app/Contents/Resources/Hippo.icns
 
 cat > dist/Hippo.app/Contents/Info.plist <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -21,6 +22,7 @@ cat > dist/Hippo.app/Contents/Info.plist <<PLIST
   <key>CFBundleVersion</key><string>$VER</string>
   <key>CFBundleShortVersionString</key><string>$VER</string>
   <key>CFBundleExecutable</key><string>hippo-app</string>
+  <key>CFBundleIconFile</key><string>Hippo</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>LSMinimumSystemVersion</key><string>11.0</string>
   <key>NSHighResolutionCapable</key><true/>
