@@ -3307,6 +3307,41 @@ dependencies = [
 ]
 
 [[package]]
+name = "hippo-app"
+version = "0.1.0"
+dependencies = [
+ "gpui-kit",
+ "hippo_core",
+ "raw-window-handle",
+ "serde_json",
+]
+
+[[package]]
+name = "hippo_cli"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "hippo_core",
+ "serde_json",
+ "tiny_http",
+ "ureq 2.12.1",
+]
+
+[[package]]
+name = "hippo_core"
+version = "0.1.0"
+dependencies = [
+ "candle-core",
+ "fastembed",
+ "regex",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "ureq 2.12.1",
+]
+
+[[package]]
 name = "hkdf"
 version = "0.12.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7730,41 +7765,6 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
-
-[[package]]
-name = "hippo_cli"
-version = "0.1.0"
-dependencies = [
- "clap",
- "serde_json",
- "tiny_http",
- "ureq 2.12.1",
- "hippo_core",
-]
-
-[[package]]
-name = "hippo_core"
-version = "0.1.0"
-dependencies = [
- "candle-core",
- "fastembed",
- "regex",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "ureq 2.12.1",
-]
-
-[[package]]
-name = "hippo"
-version = "0.1.0"
-dependencies = [
- "gpui-kit",
- "raw-window-handle",
- "serde_json",
- "hippo_core",
-]
 
 [[package]]
 name = "vswhom"

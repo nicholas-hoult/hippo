@@ -148,7 +148,7 @@ fn main() {
                 println!("用法: hippo-server [init] [--host H] [--port P]");
                 return;
             }
-            "--with-bot" => eprintln!("提示: --with-bot（HippoBot）未实现，已忽略"),
+            "--with-bot" => eprintln!("提示: --with-bot（内置 Bot）未实现，已忽略"),
             other => {
                 eprintln!("未知参数: {other}");
                 std::process::exit(2);

@@ -1,4 +1,4 @@
-//! 状态 / 管理标签：system.status 概览、任务列表、重建索引、.hippopack 导出导入、配置展示。
+//! 状态 / 管理标签：system.status 概览、任务列表、重建索引、.hippack 导出导入、配置展示。
 
 use gpui_kit::component::{
     button::Button,
@@ -60,8 +60,8 @@ impl Workbench {
                 tasks: vec![],
                 config,
                 export_uri: new_input(window, cx, "要导出的 URI，如 hippo://resources/docs", "hippo://resources"),
-                export_to: new_input(window, cx, "导出到文件，如 /tmp/docs.hippopack", ""),
-                import_file: new_input(window, cx, ".hippopack 文件路径", ""),
+                export_to: new_input(window, cx, "导出到文件，如 /tmp/docs.hippack", ""),
+                import_file: new_input(window, cx, ".hippack 文件路径", ""),
                 import_parent: new_input(window, cx, "导入到 parent", "hippo://resources"),
                 force: false,
                 msg: None,
@@ -180,7 +180,7 @@ impl Workbench {
         });
         let tasks_sec = ui::section("任务", cx).child(v_flex().children(task_rows)).child(ui::caption("仅保存当前进程内的任务记录", cx));
 
-        let pack = ui::section("导出 / 导入 .hippopack", cx)
+        let pack = ui::section("导出 / 导入 .hippack", cx)
             .child(ui::field("导出 URI", &export_uri, cx))
             .child(ui::field("导出到", &export_to, cx))
             .child(div().child(Button::new("adm-export").small().outline().icon(IconName::Download).label("导出").on_click(cx.listener(|this, _, _, cx| {
@@ -209,7 +209,7 @@ impl Workbench {
                         let Some(a) = this.admin_mut() else { return };
                         let (file, parent, force) = (a.import_file.read(cx).value().trim().to_string(), a.import_parent.read(cx).value().trim().to_string(), a.force);
                         if file.is_empty() {
-                            a.msg = Some((true, "请填写 .hippopack 文件路径".into()));
+                            a.msg = Some((true, "请填写 .hippack 文件路径".into()));
                         } else {
                             this.backend.call(Tag::PackImport, "pack.import", json!({"file_path": file, "parent": parent, "force": force}));
                         }

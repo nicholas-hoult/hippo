@@ -1,5 +1,5 @@
 [package]
-name = "hippo"
+name = "hippo-app"
 edition.workspace = true
 version.workspace = true
 publish.workspace = true

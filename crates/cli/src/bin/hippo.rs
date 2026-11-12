@@ -1,5 +1,5 @@
 //! hippo：hippo 命令行，Agent 上下文数据库命令行。
-//! 默认直连本地数据目录；配置了 ovcli.conf 的 url（或 --url）则走 HTTP 服务。
+//! 默认直连本地数据目录；配置了 hippo-cli.conf 的 url（或 --url）则走 HTTP 服务。
 
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
@@ -11,7 +11,7 @@ use hippo_core::config::{CliConfig, Config};
 #[derive(Parser)]
 #[command(name = "hippo", version, about = "hippo：Agent 上下文数据库命令行")]
 struct Cli {
-    /// 服务地址（默认读 ovcli.conf；都没有则本地直连）
+    /// 服务地址（默认读 hippo-cli.conf；都没有则本地直连）
     #[arg(long, global = true)]
     url: Option<String>,
     #[arg(long, global = true)]
@@ -33,7 +33,7 @@ struct Cli {
 enum Cmd {
     /// 状态概览
     Status,
-    /// 查看 / 修改 CLI 配置（ovcli.conf）：`hippo config`、`hippo config set url http://...`
+    /// 查看 / 修改 CLI 配置（hippo-cli.conf）：`hippo config`、`hippo config set url http://...`
     Config { action: Option<String>, key: Option<String>, value: Option<String> },
     /// 导入资源：本地文件/目录、URL，或 --text 直接给文本
     AddResource {
@@ -165,9 +165,9 @@ enum Cmd {
     Session(SessionCmd),
     #[command(subcommand)]
     Task(TaskCmd),
-    /// 导出子树为 .hippopack
+    /// 导出子树为 .hippack
     Export { uri: String, file: String },
-    /// 导入 .hippopack
+    /// 导入 .hippack
     Import {
         file: String,
         #[arg(long, default_value = "hippo://resources")]

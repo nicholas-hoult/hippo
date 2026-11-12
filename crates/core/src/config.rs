@@ -1,4 +1,4 @@
-//! 配置：`~/.hippo/hippo.conf`（服务/内核）与 `ovcli.conf`（CLI 客户端）。
+//! 配置：`~/.hippo/hippo.conf`（服务/内核）与 `hippo-cli.conf`（CLI 客户端）。
 //! 环境变量 `HIPPO_HOME` 可改配置目录（测试用）。
 
 use crate::error::Result;
@@ -147,7 +147,7 @@ pub struct CliConfig {
 
 impl CliConfig {
     pub fn path() -> PathBuf {
-        home_dir().join("ovcli.conf")
+        home_dir().join("hippo-cli.conf")
     }
     pub fn load() -> Self {
         std::fs::read_to_string(Self::path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()

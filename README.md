@@ -54,4 +54,4 @@ Ollama / 火山 Ark 同样走 OpenAI 兼容接口。换 embedding 模型后启�
 
 - 存储是 SQLite + 自写 HNSW，不兼容其数据格式；
 - 无 VLM 时摘要和记忆提取退化为规则，质量低于官方；
-- 未实现：HippoBot（`--with-bot`）、`hippo compile`、PDF/Office 解析、Python/Go/TS SDK。
+- 未实现：内置 Bot（`--with-bot`）、`hippo compile`、PDF/Office 解析、Python/Go/TS SDK。

@@ -136,7 +136,7 @@ impl Tenants {
     }
 
     fn new_key() -> String {
-        format!("ovk_{}", random_hex(24))
+        format!("hpk_{}", random_hex(24))
     }
 
     pub fn authenticate(&self, key: &str) -> Option<Ctx> {

@@ -25,7 +25,7 @@ fn main() {
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::centered(size(px(1320.), px(840.)), cx)),
             window_min_size: Some(size(px(960.), px(600.))),
-            titlebar: Some(TitlebarOptions { title: Some("hippo".into()), appears_transparent: true, traffic_light_position: Some(point(px(14.), px(13.))) }),
+            titlebar: Some(TitlebarOptions { title: Some("Hippo".into()), appears_transparent: true, traffic_light_position: Some(point(px(14.), px(13.))) }),
             ..Default::default()
         };
         let (handle, wb) = gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| app::Workbench::new(window, cx))).expect("无法打开窗口");

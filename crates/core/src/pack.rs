@@ -1,4 +1,4 @@
-//! `.hippopack`：把一棵子树导出成单个 JSON 文件（节点内容 + L0/L1 + 关联），导入时重新生成向量。
+//! `.hippack`：把一棵子树导出成单个 JSON 文件（节点内容 + L0/L1 + 关联），导入时重新生成向量。
 //! 向量不入包：换 embedding 模型后导入也能用。
 
 use crate::error::{Error, Result};
@@ -17,9 +17,9 @@ impl Space {
             nodes.push(json!({"rel": rel, "is_dir": n.is_dir, "content": n.content, "abstract": n.abstract_, "overview": n.overview, "meta": n.meta}));
         }
         let rels: Vec<Value> = self.all_relations_in(&root)?.into_iter().map(|(f, t, r)| json!({"from": f, "to": t, "reason": r})).collect();
-        let pack = json!({"format": "hippopack", "version": 1, "root_name": uri::name(&root), "nodes": nodes, "relations": rels});
+        let pack = json!({"format": "hippack", "version": 1, "root_name": uri::name(&root), "nodes": nodes, "relations": rels});
         let p = crate::config::expand(out_path);
-        let p = if p.extension().is_none() { p.with_extension("hippopack") } else { p };
+        let p = if p.extension().is_none() { p.with_extension("hippack") } else { p };
         std::fs::write(&p, serde_json::to_string(&pack)?)?;
         Ok(json!({"file": p.to_string_lossy(), "nodes": nodes.len()}))
     }
@@ -27,8 +27,8 @@ impl Space {
     pub fn import_pack(&self, file: &str, parent: &str, force: bool) -> Result<Value> {
         let raw = std::fs::read_to_string(crate::config::expand(file))?;
         let pack: Value = serde_json::from_str(&raw)?;
-        if pack["format"] != "hippopack" {
-            return Err(Error::invalid("不是 hippopack 文件"));
+        if pack["format"] != "hippack" {
+            return Err(Error::invalid("不是 hippack 文件"));
         }
         let parent = uri::normalize(parent)?;
         let root = uri::join(&parent, pack["root_name"].as_str().unwrap_or("imported"));
@@ -41,14 +41,14 @@ impl Space {
         self.mkdir(&root)?;
         let mut count = 0;
         let mut dirs = vec![root.clone()];
-        for n in pack["nodes"].as_array().ok_or_else(|| Error::invalid("hippopack 缺 nodes"))? {
+        for n in pack["nodes"].as_array().ok_or_else(|| Error::invalid("hippack 缺 nodes"))? {
             let rel = n["rel"].as_str().unwrap_or("");
             if rel.is_empty() {
                 continue;
             }
             let u = uri::normalize(&uri::join(&root, rel))?;
             if !uri::is_under(&u, &root) {
-                return Err(Error::invalid("hippopack 含越界路径"));
+                return Err(Error::invalid("hippack 含越界路径"));
             }
             if n["is_dir"].as_bool().unwrap_or(false) {
                 self.mkdir(&u)?;

@@ -149,7 +149,7 @@ fn tenancy_isolation() {
     let e = engine();
     let root = Ctx::local();
     let created = call(&e, &root, "admin.create_account", json!({"account": "acme", "admin_user": "alice"}));
-    assert!(created["user_key"].as_str().unwrap().starts_with("ovk_"));
+    assert!(created["user_key"].as_str().unwrap().starts_with("hpk_"));
     let bob_key = call(&e, &Ctx { account: "acme".into(), user: "alice".into(), agent: "default".into(), role: Role::Admin }, "admin.register_user", json!({"user": "bob"}))["user_key"].as_str().unwrap().to_string();
     let alice = e.tenants.authenticate(created["user_key"].as_str().unwrap()).unwrap();
     let bob = e.tenants.authenticate(&bob_key).unwrap();

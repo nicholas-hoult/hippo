@@ -271,7 +271,7 @@ impl Workbench {
             .border_b_1()
             .border_color(t.title_bar_border)
             .window_control_area(WindowControlArea::Drag)
-            .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(t.foreground.opacity(0.85)).child("hippo"))
+            .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(t.foreground.opacity(0.85)).child("Hippo"))
             .child(div().text_size(px(11.)).font_family(t.mono_font_family.clone()).text_color(t.muted_foreground).child(ws))
     }
 
@@ -336,7 +336,7 @@ impl Workbench {
             (IconName::Search, "检索", "find 目录递归检索 · search 会话感知 · grep · glob"),
             (IconName::MessageSquare, "会话", "追加消息，commit 后归档并提取长期记忆"),
             (IconName::Brain, "记忆", "profile / preferences / entities / events / cases / patterns"),
-            (IconName::Activity, "状态", "索引、后台任务、.hippopack 导出导入、配置"),
+            (IconName::Activity, "状态", "索引、后台任务、.hippack 导出导入、配置"),
         ];
         v_flex()
             .size_full()
