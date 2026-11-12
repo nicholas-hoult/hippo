@@ -1,4 +1,4 @@
-//! hippo：hippo 命令行。
+//! hippo：hippo 命令行，Agent 上下文数据库命令行。
 //! 默认直连本地数据目录；配置了 ovcli.conf 的 url（或 --url）则走 HTTP 服务。
 
 use clap::{Parser, Subcommand};

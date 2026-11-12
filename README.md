@@ -1,6 +1,6 @@
 # hippo
 
-给 AI Agent 用的上下文数据库，Rust 实现，附 GPUI 桌面客户端。
+给 AI Agent 用的上下文数据库（hippo:// 文件系统范式），Rust 实现，附 GPUI 桌面客户端。
 
 把 Agent 需要的知识、记忆、技能统一放进一棵 `hippo://` 文件系统树；每个节点有三层内容：
 **L0 摘要**（一句话）、**L1 概览**、**L2 正文**；检索时先在目录层级里递归下钻，再按需读正文。
@@ -50,7 +50,7 @@ HTTP：`POST /api/v1/<op>`（如 `search.find`），头 `X-API-Key`，响应 `{s
 
 Ollama / 火山 Ark 同样走 OpenAI 兼容接口。换 embedding 模型后启动时自动重建向量。
 
-## 实现说明
+## 与同类产品的差异
 
 - 存储是 SQLite + 自写 HNSW，不兼容其数据格式；
 - 无 VLM 时摘要和记忆提取退化为规则，质量低于官方；
