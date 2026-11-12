@@ -1,5 +1,6 @@
 //! Embedding 与 LLM（VLM）的可插拔后端。
 //! - `hash`：特征哈希（带符号），离线、确定性，只有词面相似度；
+//! - `local`：进程内本地模型（fastembed 的 candle 后端，默认 BAAI/bge-small-zh-v1.5，需 feature `local-embed`）；
 //! - `openai`：OpenAI 兼容 `/embeddings`（OpenAI / Ollama / 火山 Ark 等）。
 
 use crate::config::{Config, ModelConf};
@@ -146,9 +147,74 @@ impl Embedder for OpenAiEmbedder {
     }
 }
 
+const LOCAL_DEFAULT_MODEL: &str = "BAAI/bge-small-zh-v1.5";
+const LOCAL_DEFAULT_DIM: usize = 512;
+
+/// 本地模型：首次 embed 时才加载（可能要下载权重），构建本身不联网。
+pub struct LocalEmbedder {
+    model: String,
+    dim: usize,
+    #[cfg(feature = "local-embed")]
+    inner: std::sync::OnceLock<std::result::Result<fastembed::BertTextEmbedding, String>>,
+}
+
+impl LocalEmbedder {
+    pub fn new(conf: &ModelConf) -> Self {
+        Self {
+            model: if conf.model.is_empty() { LOCAL_DEFAULT_MODEL.into() } else { conf.model.clone() },
+            dim: if conf.dimension == 0 { LOCAL_DEFAULT_DIM } else { conf.dimension },
+            #[cfg(feature = "local-embed")]
+            inner: std::sync::OnceLock::new(),
+        }
+    }
+}
+
+impl Embedder for LocalEmbedder {
+    fn dim(&self) -> usize {
+        self.dim
+    }
+    fn signature(&self) -> String {
+        format!("local:{}:{}", self.model, self.dim)
+    }
+    #[cfg(feature = "local-embed")]
+    fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+        let model = self
+            .inner
+            .get_or_init(|| {
+                // fastembed 默认把缓存建在当前目录，换目录运行会重复下载；固定到配置目录下
+                if std::env::var_os("FASTEMBED_CACHE_DIR").is_none() {
+                    // SAFETY: 仅在模型首次加载时、由 OnceLock 保证只执行一次；此时没有其他线程读写该变量
+                    unsafe { std::env::set_var("FASTEMBED_CACHE_DIR", crate::config::home_dir().join("models")) };
+                }
+                fastembed::BertTextEmbedding::from_hf(&self.model, &candle_core::Device::Cpu, candle_core::DType::F32, 512)
+                    .map_err(|e| format!("加载本地模型 {} 失败（首次使用需联网下载，可设 HF_ENDPOINT 使用镜像）: {e}", self.model))
+            })
+            .as_ref()
+            .map_err(|e| Error::internal(e.clone()))?;
+        let mut out = Vec::with_capacity(texts.len());
+        for batch in texts.chunks(16) {
+            let inputs: Vec<String> = batch.iter().map(|t| crate::text::truncate_chars(t, 1500)).collect();
+            let vecs = model.embed(&inputs).map_err(|e| Error::internal(format!("本地 embedding 失败: {e}")))?;
+            for mut v in vecs {
+                if v.len() != self.dim {
+                    return Err(Error::internal(format!("本地模型维度 {} 与配置 {} 不符，请修正 embedding.dimension", v.len(), self.dim)));
+                }
+                l2_normalize(&mut v);
+                out.push(v);
+            }
+        }
+        Ok(out)
+    }
+    #[cfg(not(feature = "local-embed"))]
+    fn embed(&self, _texts: &[String]) -> Result<Vec<Vec<f32>>> {
+        Err(Error::invalid("此构建未包含本地模型（需启用 feature local-embed）"))
+    }
+}
+
 pub fn build_embedder(cfg: &Config) -> Result<Box<dyn Embedder>> {
     match cfg.embedding.provider.as_str() {
         "" | "hash" => Ok(Box::new(HashEmbedder::new(if cfg.embedding.dimension == 0 { 512 } else { cfg.embedding.dimension }))),
+        "local" => Ok(Box::new(LocalEmbedder::new(&cfg.embedding))),
         "openai" | "ollama" | "volcengine" => Ok(Box::new(OpenAiEmbedder::new(cfg.embedding.clone())?)),
         p => Err(Error::invalid(format!("未知 embedding.provider: {p}"))),
     }
@@ -218,6 +284,34 @@ mod tests {
         let s1 = dot(&e.embed_one("deploy server"), &e.embed_one("deployment of servers"));
         let s2 = dot(&e.embed_one("deploy server"), &e.embed_one("banana smoothie recipe"));
         assert!(s1 > s2);
+    }
+
+    /// provider=local 必须被识别（不能报"未知 provider"），并带默认模型与维度；
+    /// 构建时不加载模型（懒加载），所以这里不需要联网。
+    #[test]
+    fn local_provider_is_recognized() {
+        let mut cfg = Config::default();
+        cfg.embedding.provider = "local".into();
+        match build_embedder(&cfg) {
+            Ok(e) => {
+                assert_eq!(e.dim(), 512);
+                assert_eq!(e.signature(), "local:BAAI/bge-small-zh-v1.5:512");
+            }
+            Err(err) => assert!(!err.to_string().contains("未知"), "{err}"),
+        }
+    }
+
+    /// 真实模型：需联网下载 ~100MB，手动跑 `cargo test -p hippo_core -- --ignored`
+    #[cfg(feature = "local-embed")]
+    #[test]
+    #[ignore]
+    fn local_model_semantic_order() {
+        let mut cfg = Config::default();
+        cfg.embedding.provider = "local".into();
+        let e = build_embedder(&cfg).unwrap();
+        let v = e.embed(&["如何给向量数据库建索引".into(), "HNSW 近似最近邻索引的构建方法".into(), "今天晚饭吃什么".into()]).unwrap();
+        assert_eq!(v[0].len(), 512);
+        assert!(dot(&v[0], &v[1]) > dot(&v[0], &v[2]) + 0.2);
     }
 
     #[test]

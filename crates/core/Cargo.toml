@@ -5,7 +5,14 @@ version.workspace = true
 publish.workspace = true
 description = "hippo 内核：hippo:// 上下文文件系统、向量索引、分层检索、会话与记忆"
 
+[features]
+default = ["local-embed"]
+# 进程内本地 embedding（fastembed candle 后端，纯 Rust，不依赖 onnxruntime）
+local-embed = ["dep:fastembed", "dep:candle-core"]
+
 [dependencies]
+fastembed = { version = "7.7.0", default-features = false, features = ["bert-text"], optional = true }
+candle-core = { version = "*", optional = true }
 rusqlite = { version = "0.37", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

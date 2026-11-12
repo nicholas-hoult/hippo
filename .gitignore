@@ -8,3 +8,4 @@
 /target-app
 /target-release
 /dist
+/.fastembed_cache

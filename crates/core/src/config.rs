@@ -31,7 +31,7 @@ pub struct StorageConf {
 #[serde(default)]
 #[derive(Default)]
 pub struct ModelConf {
-    /// embedding: hash | openai（OpenAI 兼容：OpenAI / Ollama / 火山 Ark ...）；vlm: 空 | openai
+    /// embedding: hash | local（进程内 bge 模型）| openai（OpenAI 兼容：OpenAI / Ollama / 火山 Ark ...）；vlm: 空 | openai
     pub provider: String,
     pub model: String,
     pub api_base: String,
