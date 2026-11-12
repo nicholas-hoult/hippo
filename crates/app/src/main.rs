@@ -4,6 +4,7 @@ mod admin;
 mod app;
 mod import;
 mod memory;
+mod menu;
 mod modal;
 mod search;
 mod shots;

@@ -6,6 +6,7 @@ use std::time::Instant;
 use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     input::{Input, InputEvent, InputState},
+    menu::PopupMenu,
     table::{Column, DataTable, TableDelegate, TableEvent, TableState},
     *,
 };
@@ -98,11 +99,13 @@ pub struct ResultDelegate {
     pub uris: Vec<String>,
     empty: SharedString,
     max_score: f32,
+    /// 右键菜单要回到 Workbench 上执行动作
+    pub host: Option<WeakEntity<Workbench>>,
 }
 
 impl ResultDelegate {
     fn new() -> Self {
-        Self { columns: vec![], rows: vec![], uris: vec![], empty: "输入查询后回车或点击运行".into(), max_score: 0.0 }
+        Self { columns: vec![], rows: vec![], uris: vec![], empty: "输入查询后回车或点击运行".into(), max_score: 0.0, host: None }
     }
 
     fn load(&mut self, p: Parsed, empty: &str) {
@@ -135,6 +138,11 @@ impl TableDelegate for ResultDelegate {
             "类型" | "匹配原因" | "行" => cell.text_color(cx.theme().muted_foreground).child(text),
             _ => cell.child(text),
         }
+    }
+    fn context_menu(&mut self, row_ix: usize, menu: PopupMenu, _w: &mut Window, _cx: &mut Context<TableState<Self>>) -> PopupMenu {
+        let (Some(uri), Some(host)) = (self.uris.get(row_ix).cloned(), self.host.as_ref().and_then(|h| h.upgrade())) else { return menu };
+        let on = crate::menu::dispatcher(host, move |this, act, w, cx| this.search_act(act, &uri, w, cx));
+        crate::menu::build_menu(menu, &crate::menu::search_entries(), &on)
     }
     fn render_empty(&mut self, _w: &mut Window, cx: &mut Context<TableState<Self>>) -> impl IntoElement {
         v_flex().size_full().items_center().justify_center().gap_2().text_color(cx.theme().muted_foreground).child(Icon::new(IconName::Search).size_5()).child(div().text_sm().child(self.empty.clone()))
@@ -179,6 +187,8 @@ impl Workbench {
             let limit = mk(window, cx, "条数", "10");
             let session = mk(window, cx, "session_id（可选）", "");
             let table = cx.new(|cx| TableState::new(ResultDelegate::new(), window, cx).col_resizable(true).sortable(false));
+            let host = cx.entity().downgrade();
+            table.update(cx, |t, _| t.delegate_mut().host = Some(host));
             cx.subscribe_in(&table, window, |this, table, ev: &TableEvent, window, cx| {
                 if let TableEvent::SelectRow(ix) | TableEvent::DoubleClickedRow(ix) = ev
                     && let Some(u) = table.read(cx).delegate().uris.get(*ix).cloned()

@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     input::{EditorState, InputState},
+    menu::ContextMenuExt as _,
     *,
 };
 use gpui_kit::assets::IconName;
@@ -27,6 +28,7 @@ use crate::worker::{Backend, Event, Tag};
 actions!(hippo, [FocusSearch, RefreshTree, CloseTab, CloseModal]);
 
 pub fn bind_keys(cx: &mut gpui_kit::App) {
+    crate::menu::bind_tree_keys(cx);
     cx.bind_keys([
         KeyBinding::new("cmd-k", FocusSearch, None),
         KeyBinding::new("cmd-r", RefreshTree, None),
@@ -96,6 +98,8 @@ pub struct Workbench {
     last_poll: Instant,
     dark: bool,
     focus: FocusHandle,
+    /// 目录树的焦点：树获得焦点时上下键 / 回车 / Delete / F2 才生效
+    pub tree_focus: FocusHandle,
     _poll: Task<()>,
 }
 
@@ -130,6 +134,7 @@ impl Workbench {
             last_poll: Instant::now(),
             dark,
             focus: cx.focus_handle(),
+            tree_focus: cx.focus_handle(),
             _poll: poll,
         }
     }
@@ -155,7 +160,7 @@ impl Workbench {
         self.backend.call(Tag::Status, "system.status", json!({}));
     }
 
-    fn viewer_dirty(&self, ix: usize, cx: &App) -> bool {
+    pub(crate) fn viewer_dirty(&self, ix: usize, cx: &App) -> bool {
         match self.tabs.get(ix).map(|t| &t.kind) {
             Some(TabKind::Viewer(v)) => v.info.as_ref().is_some_and(|n| !n.is_dir) && v.e2.read(cx).value().as_ref() != v.loaded2.as_str(),
             _ => false,
@@ -279,6 +284,7 @@ impl Workbench {
         let theme = cx.theme().clone();
         let accent = crate::theme::accent(theme.mode.is_dark());
         let labels: Vec<(IconName, String)> = self.tabs.iter().map(|t| self.tab_label(&t.kind)).collect();
+        let (host, tab_count) = (cx.entity(), self.tabs.len());
         h_flex()
             .h(px(36.))
             .px_1()
@@ -289,6 +295,9 @@ impl Workbench {
             .child(
                 h_flex().id("tab-strip").flex_1().min_w_0().items_stretch().overflow_x_scroll().children(labels.into_iter().enumerate().map(|(i, (icon, title))| {
                     let active = i == self.active;
+                    let (tab_id, has_uri) = (self.tabs[i].id, matches!(self.tabs[i].kind, TabKind::Viewer(_)));
+                    let on = crate::menu::dispatcher(host.clone(), move |this, act, _, cx| this.tab_act(act, tab_id, cx));
+                    let entries = crate::menu::tab_entries(i, tab_count, has_uri);
                     h_flex()
                         .id(("tab", i))
                         .px_3()
@@ -308,6 +317,7 @@ impl Workbench {
                             this.active = i;
                             cx.notify();
                         }))
+                        .context_menu(crate::menu::menu_builder(entries, on))
                 })),
             )
             .child(

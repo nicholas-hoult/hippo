@@ -33,11 +33,16 @@ pub struct ImportForm {
 
 impl Workbench {
     pub fn open_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_import_at("hippo://resources", window, cx);
+    }
+
+    /// 打开导入对话框，并把目标 parent 预填成 `parent`（右键「导入到此处」用）
+    pub fn open_import_at(&mut self, parent: &str, window: &mut Window, cx: &mut Context<Self>) {
         let form = ImportForm {
             mode: ImportMode::Path,
             path: new_input(window, cx, "本地路径（文件 / 目录）或 http(s):// URL", ""),
             name: new_input(window, cx, "名称（粘贴文本时必填，如 note.md）", ""),
-            parent: new_input(window, cx, "目标 parent", "hippo://resources"),
+            parent: new_input(window, cx, "目标 parent", parent),
             reason: new_input(window, cx, "导入原因（可选）", ""),
             text: new_editor(window, cx, "粘贴文本；技能模式下粘贴 SKILL.md 全文"),
             running: false,

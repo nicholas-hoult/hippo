@@ -18,10 +18,25 @@ pub fn run(window: AnyWindowHandle, wb: Entity<Workbench>, dir: String, cx: &mut
                 Err(e) => eprintln!("窗口不可用 {name}: {e}"),
             }
         };
+        // 合成右键：先移动鼠标让 hitbox 命中，再按下右键（右键菜单是鼠标事件，只能这样触发）
+        let right_click = |x: f32, y: f32, cx: &mut AsyncApp| {
+            let pos = point(px(x), px(y));
+            let _ = cx.update_window(window, |_, window, cx| {
+                window.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent { position: pos, pressed_button: None, modifiers: Modifiers::default() }), cx);
+                window.dispatch_event(PlatformInput::MouseDown(MouseDownEvent { button: MouseButton::Right, position: pos, modifiers: Modifiers::default(), click_count: 1, first_mouse: false }), cx);
+            });
+        };
+        // 点一下空白处关掉菜单
+        let dismiss = |cx: &mut AsyncApp| {
+            let pos = point(px(900.), px(780.));
+            let _ = cx.update_window(window, |_, window, cx| {
+                window.dispatch_event(PlatformInput::MouseDown(MouseDownEvent { button: MouseButton::Left, position: pos, modifiers: Modifiers::default(), click_count: 1, first_mouse: false }), cx);
+            });
+        };
         wait(3500).await;
         shot("01-welcome", cx);
         // 展开树
-        for uri in ["hippo://resources", "hippo://resources/guide"] {
+        for uri in ["hippo://resources", "hippo://resources/docs"] {
             let u = uri.to_string();
             let _ = cx.update_window(window, |_, _, cx| {
                 wb.update(cx, |w, cx| {
@@ -33,9 +48,38 @@ pub fn run(window: AnyWindowHandle, wb: Entity<Workbench>, dir: String, cx: &mut
             });
             wait(1200).await;
         }
-        let _ = cx.update_window(window, |_, window, cx| wb.update(cx, |w, cx| w.open_viewer("hippo://resources/guide/intro.md", window, cx)));
+        let _ = cx.update_window(window, |_, window, cx| wb.update(cx, |w, cx| w.open_viewer("hippo://resources/docs/a.md", window, cx)));
         wait(1500).await;
         shot("02-viewer", cx);
+        // 目录树行右键（第 2 行：resources 目录；侧栏标题 38 + 树头 38 + 每行 26）
+        right_click(120., 38. + 38. + 26. + 13., cx);
+        wait(600).await;
+        shot("09-menu-tree-dir", cx);
+        dismiss(cx);
+        wait(300).await;
+        // 文件行右键（第 4 行：a.md）
+        right_click(120., 38. + 38. + 26. * 3. + 13., cx);
+        wait(600).await;
+        shot("11-menu-tree-file", cx);
+        dismiss(cx);
+        wait(300).await;
+        // 标签页右键，并点「复制 URI」验证动作真的执行（应出现"已复制 URI"提示）
+        right_click(364., 56., cx);
+        wait(600).await;
+        shot("10-menu-tab", cx);
+        let click = |x: f32, y: f32, cx: &mut AsyncApp| {
+            let pos = point(px(x), px(y));
+            let _ = cx.update_window(window, |_, window, cx| {
+                window.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent { position: pos, pressed_button: None, modifiers: Modifiers::default() }), cx);
+                window.dispatch_event(PlatformInput::MouseDown(MouseDownEvent { button: MouseButton::Left, position: pos, modifiers: Modifiers::default(), click_count: 1, first_mouse: false }), cx);
+                window.dispatch_event(PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Left, position: pos, modifiers: Modifiers::default(), click_count: 1 }), cx);
+            });
+        };
+        click(419., 110., cx);
+        wait(500).await;
+        shot("12-copy-toast", cx);
+        dismiss(cx);
+        wait(300).await;
         let _ = cx.update_window(window, |_, window, cx| wb.update(cx, |w, cx| w.open_search(window, cx)));
         wait(800).await;
         shot("03-search-empty", cx);
@@ -43,13 +87,19 @@ pub fn run(window: AnyWindowHandle, wb: Entity<Workbench>, dir: String, cx: &mut
             wb.update(cx, |w, cx| {
                 if let Some(s) = w.search_mut() {
                     let q = s.query.clone();
-                    q.update(cx, |i, cx| i.set_value("怎么部署", window, cx));
+                    q.update(cx, |i, cx| i.set_value("怎么加速相似度搜索", window, cx));
                 }
                 w.run_search(cx);
             })
         });
         wait(2000).await;
         shot("04-search-result", cx);
+        // 检索结果行右键（结果表第一行）
+        right_click(400., 310., cx);
+        wait(600).await;
+        shot("13-menu-search", cx);
+        dismiss(cx);
+        wait(300).await;
         let _ = cx.update_window(window, |_, window, cx| wb.update(cx, |w, cx| w.open_sessions(window, cx)));
         wait(1200).await;
         shot("05-sessions", cx);

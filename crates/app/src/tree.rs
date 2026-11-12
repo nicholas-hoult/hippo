@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 
 use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
+    menu::ContextMenuExt as _,
     *,
 };
 use gpui_kit::assets::IconName;
@@ -173,6 +174,15 @@ impl Workbench {
         };
         let accent = crate::theme::accent(theme.mode.is_dark());
         v_flex()
+            .key_context("Tree")
+            .track_focus(&self.tree_focus)
+            .on_action(cx.listener(|this, _: &crate::menu::TreeUp, _, cx| this.tree_key_step(-1, cx)))
+            .on_action(cx.listener(|this, _: &crate::menu::TreeDown, _, cx| this.tree_key_step(1, cx)))
+            .on_action(cx.listener(|this, _: &crate::menu::TreeLeft, _, cx| this.tree_key_fold(false, cx)))
+            .on_action(cx.listener(|this, _: &crate::menu::TreeRight, _, cx| this.tree_key_fold(true, cx)))
+            .on_action(cx.listener(|this, _: &crate::menu::TreeOpen, w, cx| this.tree_key_open(w, cx)))
+            .on_action(cx.listener(|this, _: &crate::menu::TreeDelete, _, cx| this.tree_key_delete(cx)))
+            .on_action(cx.listener(|this, _: &crate::menu::TreeRename, w, cx| this.tree_key_rename(w, cx)))
             .size_full()
             .bg(theme.sidebar)
             .border_r_1()
@@ -207,7 +217,15 @@ impl Workbench {
                         .into_any_element(),
                 }
             } else {
-                uniform_list("tree", n, cx.processor(move |this, range: std::ops::Range<usize>, _w, cx| range.map(|i| this.render_tree_row(i, &rows[i], cx)).collect::<Vec<_>>())).flex_1().px_1().into_any_element()
+                div()
+                    .id("tree-body")
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .child(uniform_list("tree", n, cx.processor(move |this, range: std::ops::Range<usize>, _w, cx| range.map(|i| this.render_tree_row(i, &rows[i], cx)).collect::<Vec<_>>())).flex_1().px_1())
+                    .context_menu(crate::menu::menu_builder(crate::menu::blank_entries(), crate::menu::dispatcher(cx.entity(), |this, act, w, cx| this.blank_act(act, w, cx))))
+                    .into_any_element()
             })
             .child(self.render_tree_preview(preview, cx))
     }
@@ -248,7 +266,7 @@ impl Workbench {
         } else {
             IconName::FileText
         };
-        let (n_toggle, n_click, n_hover) = (node.clone(), node.clone(), node.clone());
+        let (n_toggle, n_click, n_hover, n_menu) = (node.clone(), node.clone(), node.clone(), node.clone());
         let (u_new, u_mv, u_rm) = (node.uri.clone(), node.uri.clone(), node.uri.clone());
         let accent = crate::theme::accent(theme.mode.is_dark());
         let guides = (0..r.depth).map(|d| div().absolute().left(px(12. + d as f32 * 14.)).top_0().bottom_0().w(px(1.)).bg(theme.border.opacity(0.7)));
@@ -309,12 +327,14 @@ impl Workbench {
                     }))),
             )
             .on_click(cx.listener(move |this, _, window, cx| {
+                this.tree_focus.focus(window, cx);
                 this.tree.selected = Some(n_click.uri.clone());
                 if n_click.is_dir {
                     this.tree_toggle(&n_click);
                 }
                 this.open_viewer(&n_click.uri, window, cx);
             }))
+            .context_menu(crate::menu::menu_builder(crate::menu::tree_entries(&node), crate::menu::dispatcher(cx.entity(), move |this, act, w, cx| this.tree_act(act, &n_menu, w, cx))))
             .into_any_element()
     }
 }
