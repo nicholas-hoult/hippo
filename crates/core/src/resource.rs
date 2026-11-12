@@ -138,7 +138,15 @@ impl Space {
         Ok(json!({"root_uri": root_uri, "files": files, "status": "done"}))
     }
 
+    /// 先串行建目录、读文件（便宜），再并行写入（贵：摘要 + embedding + 入索引）
     fn import_dir(&self, dir: &Path, target: &str, wo: &WriteOpts, touched: &mut BTreeSet<String>, files: &mut usize) -> Result<()> {
+        let mut jobs: Vec<(String, String)> = Vec::new();
+        self.collect_dir(dir, target, touched, &mut jobs)?;
+        *files += jobs.len();
+        self.write_parallel(&jobs, wo)
+    }
+
+    fn collect_dir(&self, dir: &Path, target: &str, touched: &mut BTreeSet<String>, jobs: &mut Vec<(String, String)>) -> Result<()> {
         let mut entries: Vec<_> = std::fs::read_dir(dir)?.filter_map(|e| e.ok()).collect();
         entries.sort_by_key(|e| e.file_name());
         for e in entries {
@@ -152,9 +160,9 @@ impl Space {
             if ft.is_dir() {
                 self.mkdir(&child)?;
                 touched.insert(child.clone());
-                self.import_dir(&path, &child, wo, touched, files)?;
+                self.collect_dir(&path, &child, touched, jobs)?;
             } else if ft.is_file() {
-                if *files >= MAX_FILES {
+                if jobs.len() >= MAX_FILES {
                     return Err(Error::invalid(format!("目录文件数超过上限 {MAX_FILES}")));
                 }
                 if e.metadata()?.len() > MAX_FILE {
@@ -164,12 +172,52 @@ impl Space {
                 if content.trim().is_empty() {
                     continue;
                 }
-                self.write_file(&child, &content, wo)?;
                 touched.insert(target.to_string());
-                *files += 1;
+                jobs.push((child, content));
             }
         }
         Ok(())
+    }
+
+    fn ingest_threads(&self) -> usize {
+        match self.cfg.ingest_threads {
+            0 => std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(4),
+            n => n,
+        }
+    }
+
+    /// 多线程写入；任一文件失败就停止领取新任务并返回第一个错误
+    fn write_parallel(&self, jobs: &[(String, String)], wo: &WriteOpts) -> Result<()> {
+        let n = self.ingest_threads().min(jobs.len());
+        if n <= 1 {
+            for (u, c) in jobs {
+                self.write_file(u, c, wo)?;
+            }
+            return Ok(());
+        }
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let first_err: std::sync::Mutex<Option<Error>> = std::sync::Mutex::new(None);
+        std::thread::scope(|s| {
+            for _ in 0..n {
+                s.spawn(|| {
+                    loop {
+                        if first_err.lock().unwrap().is_some() {
+                            break;
+                        }
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some((u, c)) = jobs.get(i) else { break };
+                        if let Err(e) = self.write_file(u, c, wo) {
+                            first_err.lock().unwrap().get_or_insert(e);
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        match first_err.into_inner().unwrap() {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
     /// 覆盖某节点的 L0（技能用 description 当摘要），同步更新向量
@@ -279,6 +327,47 @@ impl Space {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Config;
+    use crate::embed::Embedder;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    /// 每次 embed 固定耗时 100ms，用来证明导入目录时文件是并行处理的：
+    /// 串行导入 8 个文件至少 800ms，并行应明显更快；错了就是大目录导入时 CPU 只用一个核。
+    struct SlowEmbedder;
+    impl Embedder for SlowEmbedder {
+        fn dim(&self) -> usize {
+            8
+        }
+        fn signature(&self) -> String {
+            "slow:8".into()
+        }
+        fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+            std::thread::sleep(Duration::from_millis(100));
+            Ok(texts.iter().map(|_| vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]).collect())
+        }
+    }
+
+    #[test]
+    fn import_dir_runs_files_in_parallel() {
+        let dir = std::env::temp_dir().join(format!("hippo-par-{}", std::process::id())).join("slow");
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 0..8 {
+            std::fs::write(dir.join(format!("f{i}.md")), format!("# 文件{i}\n这是第 {i} 个文件的正文内容。")).unwrap();
+        }
+        let cfg = Config { ingest_threads: 4, ..Config::offline_default() };
+        let sp = Space::open_memory(Arc::new(SlowEmbedder), None, Arc::new(cfg)).unwrap();
+        let t = Instant::now();
+        let r = sp.add_resource(&AddResource { path: Some(dir.to_string_lossy().into_owned()), ..Default::default() }).unwrap();
+        let elapsed = t.elapsed();
+        assert_eq!(r["files"], 8);
+        for i in 0..8 {
+            assert!(sp.exists(&format!("hippo://resources/slow/f{i}.md")), "缺少 f{i}.md");
+        }
+        assert!(elapsed < Duration::from_millis(600), "并行导入应明显快于串行(>=800ms)，实际 {elapsed:?}");
+        std::fs::remove_dir_all(dir.parent().unwrap()).ok();
+    }
+
     #[test]
     fn skill_frontmatter() {
         let (n, d, b) = parse_skill("---\nname: pdf-tool\ndescription: \"处理 PDF\"\n---\n# 正文\n");

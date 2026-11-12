@@ -66,6 +66,8 @@ pub struct Config {
     pub vlm: ModelConf,
     pub server: ServerConf,
     pub retrieval: RetrievalConf,
+    /// 导入目录时并行处理文件的线程数；0 = 自动（CPU 核数，最多 4）
+    pub ingest_threads: usize,
 }
 
 impl Default for StorageConf {
