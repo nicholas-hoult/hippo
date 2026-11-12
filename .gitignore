@@ -6,3 +6,5 @@
 .worktrees
 /target-app
 /target-app
+/target-release
+/dist
