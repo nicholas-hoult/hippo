@@ -82,6 +82,33 @@ pub(crate) fn blob_to_vec(b: &[u8]) -> Vec<f32> {
     b.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
 }
 
+/// 一个文件要建的向量条目：L0 摘要、L1 概览、L2 分块
+fn file_items(content: &str, abs: &str, ov: &str) -> Vec<(u8, u32, String)> {
+    let mut items: Vec<(u8, u32, String)> = Vec::new();
+    if !abs.trim().is_empty() {
+        items.push((0, 0, abs.to_string()));
+    }
+    if !ov.trim().is_empty() && ov != abs {
+        items.push((1, 0, ov.to_string()));
+    }
+    for (i, (title, ch)) in text::chunk(content, 800).into_iter().enumerate().take(400) {
+        let t = if title.is_empty() || ch.contains(&title) { ch } else { format!("{title}\n{ch}") };
+        items.push((2, i as u32, t));
+    }
+    items
+}
+
+/// 在调用方给的连接（通常是事务）里：删掉满足条件的旧向量，写入新向量
+fn store_vectors(c: &Connection, u: &str, level_pred: &dyn Fn(u8) -> bool, items: &[(u8, u32, String)], vecs: &[Vec<f32>]) -> Result<()> {
+    for l in (0..=2u8).filter(|l| level_pred(*l)) {
+        c.execute("DELETE FROM vectors WHERE uri=?1 AND level=?2", params![u, l as i64])?;
+    }
+    for ((lvl, ch, t), v) in items.iter().zip(vecs) {
+        c.execute("INSERT INTO vectors(uri,level,chunk,text,vec) VALUES(?1,?2,?3,?4,?5)", params![u, *lvl as i64, *ch as i64, t, vec_to_blob(v)])?;
+    }
+    Ok(())
+}
+
 fn row_node(r: &rusqlite::Row) -> rusqlite::Result<Node> {
     let uri: String = r.get(0)?;
     let meta: String = r.get(8)?;
@@ -305,17 +332,27 @@ impl Space {
         if opts.no_index {
             meta["no_index"] = json!(true);
         }
+        // 先算向量（不持锁、不写库）：embedding 失败时库里什么都没变
+        let items = if opts.no_index { Vec::new() } else { file_items(content, &abs, &ov) };
+        let vecs = self.embed_items(&items)?;
         let t = now();
         {
-            let c = self.conn.lock().unwrap();
-            c.execute(
+            // 节点 + 向量同一个事务：要么都是新的，要么都是旧的
+            let mut c = self.conn.lock().unwrap();
+            let tx = c.transaction()?;
+            tx.execute(
                 "INSERT INTO nodes(uri,parent,name,is_dir,content,abstract,overview,meta,size,created,updated) VALUES(?1,?2,?3,0,?4,?5,?6,?7,?8,?9,?9)
                  ON CONFLICT(uri) DO UPDATE SET content=?4,abstract=?5,overview=?6,meta=?7,size=?8,updated=?9",
                 params![u, parent, uri::name(&u), content, abs, ov, meta.to_string(), content.len() as i64, t],
             )?;
+            if !opts.no_index {
+                store_vectors(&tx, &u, &|l| l <= 2, &items, &vecs)?;
+            }
+            tx.commit()?;
         }
+        // 提交成功后才动内存索引，内存永远不会领先于库
         if !opts.no_index {
-            self.index_file(&u, content, &abs, &ov)?;
+            self.apply_to_index(&u, &|l| l <= 2, items, vecs);
         }
         Ok(())
     }
@@ -351,43 +388,35 @@ impl Space {
 
     /// 重建某文件的全部向量
     pub(crate) fn index_file(&self, u: &str, content: &str, abs: &str, ov: &str) -> Result<()> {
-        let mut items: Vec<(u8, u32, String)> = Vec::new();
-        if !abs.trim().is_empty() {
-            items.push((0, 0, abs.to_string()));
-        }
-        if !ov.trim().is_empty() && ov != abs {
-            items.push((1, 0, ov.to_string()));
-        }
-        for (i, (title, ch)) in text::chunk(content, 800).into_iter().enumerate().take(400) {
-            let t = if title.is_empty() || ch.contains(&title) { ch } else { format!("{title}\n{ch}") };
-            items.push((2, i as u32, t));
-        }
-        self.replace_vectors(u, &|lvl| lvl <= 2, items)
+        self.replace_vectors(u, &|lvl| lvl <= 2, file_items(content, abs, ov))
     }
 
-    /// 替换某 uri 下满足 level 条件的向量
-    fn replace_vectors(&self, u: &str, level_pred: &dyn Fn(u8) -> bool, items: Vec<(u8, u32, String)>) -> Result<()> {
-        let vecs = if items.is_empty() { vec![] } else { self.emb.embed(&items.iter().map(|i| i.2.clone()).collect::<Vec<_>>())? };
-        {
-            let c = self.conn.lock().unwrap();
-            let mut ids = Vec::new();
-            for l in 0..=2u8 {
-                if level_pred(l) {
-                    ids.push(l as i64);
-                }
-            }
-            for l in ids {
-                c.execute("DELETE FROM vectors WHERE uri=?1 AND level=?2", params![u, l])?;
-            }
-            for ((lvl, ch, t), v) in items.iter().zip(&vecs) {
-                c.execute("INSERT INTO vectors(uri,level,chunk,text,vec) VALUES(?1,?2,?3,?4,?5)", params![u, *lvl as i64, *ch as i64, t, vec_to_blob(v)])?;
-            }
+    fn embed_items(&self, items: &[(u8, u32, String)]) -> Result<Vec<Vec<f32>>> {
+        if items.is_empty() {
+            return Ok(vec![]);
         }
+        self.emb.embed(&items.iter().map(|i| i.2.clone()).collect::<Vec<_>>())
+    }
+
+    /// 内存索引：删掉旧的、加入新的（只在库提交成功之后调用）
+    fn apply_to_index(&self, u: &str, level_pred: &dyn Fn(u8) -> bool, items: Vec<(u8, u32, String)>, vecs: Vec<Vec<f32>>) {
         let mut idx = self.index.write().unwrap();
         idx.remove_where(&|e| e.uri == u && level_pred(e.level));
         for ((lvl, ch, t), v) in items.into_iter().zip(vecs) {
             idx.add(v, u, lvl, ch, &t);
         }
+    }
+
+    /// 替换某 uri 下满足 level 条件的向量：先算向量，再单事务写库，最后更新内存索引
+    fn replace_vectors(&self, u: &str, level_pred: &dyn Fn(u8) -> bool, items: Vec<(u8, u32, String)>) -> Result<()> {
+        let vecs = self.embed_items(&items)?;
+        {
+            let mut c = self.conn.lock().unwrap();
+            let tx = c.transaction()?;
+            store_vectors(&tx, u, level_pred, &items, &vecs)?;
+            tx.commit()?;
+        }
+        self.apply_to_index(u, level_pred, items, vecs);
         Ok(())
     }
 
@@ -573,5 +602,80 @@ impl Space {
     pub fn kv_set(&self, k: &str, v: &str) -> Result<()> {
         self.conn.lock().unwrap().execute("INSERT OR REPLACE INTO kv(k,v) VALUES(?1,?2)", params![k, v])?;
         Ok(())
+    }
+}
+
+/// 为什么单独测：`write_file` 要保证「节点 + 向量」要么一起成功、要么一起不变。
+/// 错了在 UI 上的样子：embedding 服务临时不可用（或写向量中途出错）后，文件内容已经是新的，
+/// 但检索仍指向旧内容甚至完全搜不到，只能手动 `reindex` 修复。
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// 可以随时切换成「embedding 服务不可用」的假 embedder
+    struct Flaky(Arc<AtomicBool>);
+    impl Embedder for Flaky {
+        fn dim(&self) -> usize {
+            4
+        }
+        fn signature(&self) -> String {
+            "flaky:4".into()
+        }
+        fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+            if self.0.load(Ordering::SeqCst) {
+                return Err(Error::internal("embedding 服务不可用"));
+            }
+            Ok(texts.iter().map(|_| vec![1.0, 0.0, 0.0, 0.0]).collect())
+        }
+    }
+
+    fn space() -> (Space, Arc<AtomicBool>) {
+        let fail = Arc::new(AtomicBool::new(false));
+        let s = Space::open_memory(Arc::new(Flaky(fail.clone())), None, Arc::new(Config::offline_default())).unwrap();
+        (s, fail)
+    }
+
+    fn vector_rows(s: &Space, u: &str) -> i64 {
+        s.conn.lock().unwrap().query_row("SELECT count(*) FROM vectors WHERE uri=?1", params![u], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn embed_failure_on_new_file_leaves_no_node() {
+        let (s, fail) = space();
+        fail.store(true, Ordering::SeqCst);
+        let u = "hippo://resources/a.md";
+        assert!(s.write_file(u, "第一版内容", &WriteOpts::default()).is_err());
+        assert!(s.get(u).unwrap().is_none(), "embedding 失败后不应留下只有节点、没有向量的文件");
+    }
+
+    #[test]
+    fn embed_failure_on_overwrite_keeps_old_content_and_vectors() {
+        let (s, fail) = space();
+        let u = "hippo://resources/a.md";
+        s.write_file(u, "旧内容", &WriteOpts::default()).unwrap();
+        let before = vector_rows(&s, u);
+        assert!(before > 0);
+        fail.store(true, Ordering::SeqCst);
+        assert!(s.write_file(u, "新内容", &WriteOpts::default()).is_err());
+        assert_eq!(s.require(u).unwrap().content, "旧内容");
+        assert_eq!(vector_rows(&s, u), before);
+    }
+
+    #[test]
+    fn vector_insert_failure_rolls_back_node_and_keeps_memory_index() {
+        let (s, _) = space();
+        let u = "hippo://resources/a.md";
+        s.write_file(u, "旧内容", &WriteOpts::default()).unwrap();
+        let rows = vector_rows(&s, u);
+        let mem = s.index.read().unwrap().len();
+        // 模拟写向量中途出错（磁盘满、库损坏等）
+        s.conn.lock().unwrap().execute_batch("CREATE TRIGGER boom BEFORE INSERT ON vectors BEGIN SELECT RAISE(ABORT,'boom'); END;").unwrap();
+        assert!(s.write_file(u, "新内容", &WriteOpts::default()).is_err());
+        assert_eq!(s.require(u).unwrap().content, "旧内容", "写向量失败时节点必须一起回滚");
+        assert_eq!(vector_rows(&s, u), rows, "旧向量不能被提前删掉");
+        assert_eq!(s.index.read().unwrap().len(), mem, "内存索引不能先于库变化");
+        assert!(s.write_file("hippo://resources/b.md", "另一个文件", &WriteOpts::default()).is_err());
+        assert!(s.get("hippo://resources/b.md").unwrap().is_none());
     }
 }
