@@ -24,15 +24,28 @@ pub struct AddResource {
 
 const SKIP_DIRS: [&str; 7] = ["node_modules", "target", "__pycache__", ".git", "dist", "build", ".venv"];
 const MAX_FILE: u64 = 2 * 1024 * 1024;
+/// PDF / Office 文件本身比抽出来的文字大得多，单独给上限
+const MAX_DOC_FILE: u64 = 30 * 1024 * 1024;
+
+fn ext_of(p: &Path) -> String {
+    p.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase()
+}
+
+fn size_limit(p: &Path) -> u64 {
+    if crate::doc::is_doc_ext(&ext_of(p)) { MAX_DOC_FILE } else { MAX_FILE }
+}
 const MAX_FILES: usize = 5000;
 
 fn read_text_file(p: &Path) -> Result<String> {
     let bytes = std::fs::read(p)?;
+    let ext = ext_of(p);
+    if crate::doc::is_doc_ext(&ext) {
+        return crate::doc::extract(&ext, &bytes).map_err(|e| Error::invalid(format!("{}: {e}", p.display())));
+    }
     if bytes.contains(&0) {
         return Err(Error::invalid(format!("二进制文件不支持: {}", p.display())));
     }
     let s = String::from_utf8(bytes).map_err(|_| Error::invalid(format!("不是 UTF-8 文本: {}", p.display())))?;
-    let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
     Ok(if ext == "html" || ext == "htm" { text::html_to_text(&s) } else { s })
 }
 
@@ -165,7 +178,7 @@ impl Space {
                 if jobs.len() >= MAX_FILES {
                     return Err(Error::invalid(format!("目录文件数超过上限 {MAX_FILES}")));
                 }
-                if e.metadata()?.len() > MAX_FILE {
+                if e.metadata()?.len() > size_limit(&path) {
                     continue;
                 }
                 let Ok(content) = read_text_file(&path) else { continue };

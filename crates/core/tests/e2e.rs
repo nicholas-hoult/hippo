@@ -209,3 +209,35 @@ fn persistence_survives_reopen() {
     assert_eq!(r["resources"][0]["uri"], "hippo://resources/kb/deploy.md", "{r}");
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// 为什么要测：用户把 Word / PDF 拖进导入框，期望正文能被检索；
+/// 错了的样子：docx 被当二进制丢掉（导入 0 个文件），或损坏的 PDF 让整批导入失败。
+#[test]
+fn office_and_pdf_files_are_imported_as_text() {
+    use std::io::Write;
+    let (e, c) = (engine(), Ctx::local());
+    let d = tmpdir("office");
+    let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    w.start_file("word/document.xml", zip::write::SimpleFileOptions::default()).unwrap();
+    w.write_all("<w:document><w:p><w:r><w:t>季度财报：营收增长百分之二十</w:t></w:r></w:p></w:document>".as_bytes()).unwrap();
+    std::fs::write(d.join("财报.docx"), w.finish().unwrap().into_inner()).unwrap();
+    std::fs::write(d.join("broken.pdf"), b"this is not a pdf").unwrap();
+    std::fs::write(d.join("note.md"), "# 备忘\n\n普通文本文件。").unwrap();
+
+    // 整个目录：损坏的 PDF 被跳过，不影响其他文件
+    let r = call(&e, &c, "resources.add", json!({"path": d.to_string_lossy(), "name": "docs"}));
+    assert_eq!(r["files"], 2, "{r}");
+    let tree = call(&e, &c, "fs.tree", json!({"uri": "hippo://resources/docs"})).to_string();
+    assert!(tree.contains("note.md") && tree.contains(".docx") && !tree.contains("broken"), "损坏的 PDF 不应被当文本导入: {tree}");
+    let hits = call(&e, &c, "search.grep", json!({"uri": "hippo://resources/docs", "pattern": "营收增长"}));
+    assert!(hits.to_string().contains(".docx"), "docx 正文应能被 grep 到: {hits}");
+    let found = call(&e, &c, "search.find", json!({"query": "营收增长", "target_uri": "hippo://resources/docs"}));
+    assert!(found.to_string().contains(".docx"), "docx 应能被检索: {found}");
+
+    // 单个文件
+    let one = call(&e, &c, "resources.add", json!({"path": d.join("财报.docx").to_string_lossy(), "name": "single"}));
+    assert_eq!(one["files"], 1, "{one}");
+    // 单个损坏文件：明确报错，而不是静默成功
+    assert!(api::call(&e, &c, "resources.add", &json!({"path": d.join("broken.pdf").to_string_lossy()})).is_err());
+    std::fs::remove_dir_all(d).unwrap();
+}
