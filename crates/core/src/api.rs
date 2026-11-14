@@ -96,6 +96,18 @@ pub fn call(engine: &Arc<Engine>, ctx: &Ctx, op: &str, a: &Value) -> Result<Valu
                 Ok(json!({"status": "accepted", "task_id": engine.spawn_task("reindex", move || Ok(json!({"reindexed": sp2.reindex_all()?})))}))
             }
         }
+        "compile" => {
+            ctx.require_admin()?;
+            let u = uri::normalize(s(a, "uri").unwrap_or("hippo://resources"))?;
+            ctx.check(&u)?;
+            if flag(a, "wait", true) {
+                sp.compile(&u)
+            } else {
+                sp.require(&u)?;
+                let sp2 = sp.clone();
+                Ok(json!({"status": "accepted", "task_id": engine.spawn_task("compile", move || sp2.compile(&u))}))
+            }
+        }
 
         // ── 文件系统 ──
         "fs.ls" => {

@@ -241,3 +241,22 @@ fn office_and_pdf_files_are_imported_as_text() {
     assert!(api::call(&e, &c, "resources.add", &json!({"path": d.join("broken.pdf").to_string_lossy()})).is_err());
     std::fs::remove_dir_all(d).unwrap();
 }
+
+/// compile：补配 VLM 或摘要损坏后，一条命令重建子树的 L0/L1 与向量。
+/// 错了的样子：`hippo compile` 报未知操作，或跑完后检索结果不变。
+#[test]
+fn compile_op_rebuilds_subtree() {
+    let (e, c) = (engine(), Ctx::local());
+    seed(&e, &c);
+    let r = call(&e, &c, "compile", json!({"uri": "hippo://resources/kb"}));
+    assert_eq!(r["files"], 3, "{r}");
+    assert_eq!(r["failed"], json!([]), "{r}");
+    let found = call(&e, &c, "search.find", json!({"query": "红烧肉怎么做"}));
+    assert!(found.to_string().contains("cooking.md"), "{found}");
+    // 异步形式
+    let t = call(&e, &c, "compile", json!({"uri": "hippo://resources/kb", "wait": false}));
+    assert!(t["task_id"].is_string(), "{t}");
+    assert!(e.wait_tasks(30));
+    // 不存在的目录
+    assert!(api::call(&e, &c, "compile", &json!({"uri": "hippo://resources/none"})).is_err());
+}

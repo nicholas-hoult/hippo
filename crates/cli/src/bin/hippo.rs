@@ -177,6 +177,11 @@ enum Cmd {
     },
     /// 重建全部向量
     Reindex,
+    /// 重新生成子树里所有文件的 L0 摘要 / L1 概览与向量，并刷新目录摘要（补配 VLM 后用）
+    Compile {
+        #[arg(default_value = "hippo://resources")]
+        uri: String,
+    },
     /// 管理：账户 / 用户 / Key
     #[command(subcommand)]
     Admin(AdminCmd),
@@ -458,6 +463,15 @@ fn run(cli: Cli, be: &Backend) -> hippo_core::Result<(Value, String)> {
         Cmd::Reindex => {
             let v = c("system.reindex", json!({"wait": true}))?;
             let h = format!("已重建 {} 个节点\n", v["reindexed"]);
+            (v, h)
+        }
+        Cmd::Compile { uri } => {
+            let v = c("compile", json!({"uri": uri, "wait": true}))?;
+            let failed = v["failed"].as_array().map(|a| a.len()).unwrap_or(0);
+            let mut h = format!("已重建 {} 个文件、{} 个目录的摘要与向量\n", v["files"], v["dirs"]);
+            if failed > 0 {
+                h.push_str(&format!("{failed} 个文件失败，可稍后重试: {}\n", v["failed"]));
+            }
             (v, h)
         }
         Cmd::Admin(a) => {

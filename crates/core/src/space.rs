@@ -420,6 +420,53 @@ impl Space {
         Ok(())
     }
 
+    /// 重新生成子树里所有文件的 L0/L1 与向量，再自底向上刷新目录摘要。
+    /// 用途：后来才配置了 VLM、或摘要/向量被损坏时一键重建。返回 {files, dirs}。
+    pub fn compile(&self, root: &str) -> Result<Value> {
+        let root = uri::normalize(root)?;
+        self.require(&root)?;
+        let mut files = 0usize;
+        let mut failed: Vec<String> = Vec::new();
+        let mut dirs: Vec<String> = Vec::new();
+        for info in self.subtree(&root)? {
+            if info.is_dir {
+                dirs.push(info.uri);
+                continue;
+            }
+            let node = self.require(&info.uri)?;
+            if node.meta.get("no_index").and_then(|v| v.as_bool()) == Some(true) {
+                continue;
+            }
+            // 单个文件失败（如 embedding 服务抖动）不拖垮整批，记下来让用户重试
+            match self.compile_file(&node) {
+                Ok(()) => files += 1,
+                Err(_) => failed.push(info.uri),
+            }
+        }
+        if dirs.is_empty() {
+            dirs.push(uri::parent(&root).unwrap_or_default());
+        }
+        let n_dirs = dirs.len();
+        self.refresh_dirs(&dirs)?;
+        Ok(json!({"files": files, "dirs": n_dirs, "failed": failed}))
+    }
+
+    /// 重新生成一个文件的 L0/L1 与向量：先算好，再单事务写库
+    fn compile_file(&self, node: &Node) -> Result<()> {
+        let (abs, ov) = self.summarize_file(&node.name, &node.content);
+        let items = file_items(&node.content, &abs, &ov);
+        let vecs = self.embed_items(&items)?;
+        {
+            let mut c = self.conn.lock().unwrap();
+            let tx = c.transaction()?;
+            tx.execute("UPDATE nodes SET abstract=?2, overview=?3 WHERE uri=?1", params![node.uri, abs, ov])?;
+            store_vectors(&tx, &node.uri, &|l| l <= 2, &items, &vecs)?;
+            tx.commit()?;
+        }
+        self.apply_to_index(&node.uri, &|l| l <= 2, items, vecs);
+        Ok(())
+    }
+
     /// 重算一个目录的 L0/L1 及其向量
     pub fn refresh_dir(&self, dir: &str) -> Result<()> {
         if uri::is_root(dir) {
@@ -677,5 +724,52 @@ mod tests {
         assert_eq!(s.index.read().unwrap().len(), mem, "内存索引不能先于库变化");
         assert!(s.write_file("hippo://resources/b.md", "另一个文件", &WriteOpts::default()).is_err());
         assert!(s.get("hippo://resources/b.md").unwrap().is_none());
+    }
+
+    // ───── compile（#5）─────
+
+    struct FixedLlm;
+    impl Llm for FixedLlm {
+        fn chat(&self, _system: &str, _user: &str) -> Result<String> {
+            Ok(r#"{"abstract":"LLM摘要","overview":"LLM概览"}"#.into())
+        }
+    }
+
+    fn space_with_llm() -> Space {
+        Space::open_memory(Arc::new(Flaky(Arc::new(AtomicBool::new(false)))), Some(Arc::new(FixedLlm)), Arc::new(Config::offline_default())).unwrap()
+    }
+
+    #[test]
+    fn compile_rebuilds_layers_vectors_and_dir_summaries() {
+        let s = space_with_llm();
+        let a = "hippo://resources/kb/a.md";
+        let long = "向量数据库的基本概念。".repeat(60); // > 300 字才会走 VLM
+        s.write_and_refresh(a, &long, &WriteOpts::default()).unwrap();
+        s.write_and_refresh("hippo://resources/kb/raw.md", "不建索引的原始内容", &WriteOpts { no_index: true, meta: None }).unwrap();
+        assert_eq!(s.require(a).unwrap().abstract_, "LLM摘要");
+        // 弄坏：摘要变陈旧、向量丢失、目录摘要变陈旧
+        {
+            let c = s.conn.lock().unwrap();
+            c.execute("UPDATE nodes SET abstract='STALE', overview='STALE' WHERE uri=?1 OR uri='hippo://resources/kb'", params![a]).unwrap();
+            c.execute("DELETE FROM vectors", []).unwrap();
+        }
+        *s.index.write().unwrap() = VecIndex::new(4);
+
+        let r = s.compile("hippo://resources/kb").unwrap();
+        assert_eq!(r["files"], 1, "no_index 的文件不参与: {r}");
+        assert_eq!(s.require(a).unwrap().abstract_, "LLM摘要");
+        assert_eq!(s.require(a).unwrap().overview, "LLM概览");
+        assert!(vector_rows(&s, a) > 0, "向量应被重建");
+        assert!(s.index.read().unwrap().len() > 0, "内存索引应被重建");
+        let dir = s.require("hippo://resources/kb").unwrap();
+        assert_ne!(dir.abstract_, "STALE");
+        assert!(dir.abstract_.contains("LLM摘要"), "目录摘要应由子节点摘要重新汇总: {}", dir.abstract_);
+        assert_eq!(s.require("hippo://resources/kb/raw.md").unwrap().abstract_, "", "no_index 文件不应被生成摘要");
+    }
+
+    #[test]
+    fn compile_reports_missing_root() {
+        let (s, _) = space();
+        assert!(s.compile("hippo://resources/none").is_err());
     }
 }
