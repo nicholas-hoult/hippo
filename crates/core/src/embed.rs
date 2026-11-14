@@ -245,12 +245,68 @@ impl Llm for OpenAiLlm {
     }
 }
 
+/// Anthropic 原生 Messages API（`POST {base}/v1/messages`，头 `x-api-key` + `anthropic-version`）。
+/// 也兼容把 Anthropic 协议转发出来的代理。key 为空时读环境变量，避免把密钥写进配置文件。
+pub struct AnthropicLlm {
+    conf: ModelConf,
+}
+
+pub(crate) fn anthropic_url(base: &str) -> String {
+    let b = base.trim_end_matches('/');
+    if b.ends_with("/v1/messages") {
+        b.to_string()
+    } else if b.ends_with("/v1") {
+        format!("{b}/messages")
+    } else {
+        format!("{b}/v1/messages")
+    }
+}
+
+pub(crate) fn resolve_anthropic_key(conf_key: &str, env_key: Option<&str>) -> String {
+    if conf_key.is_empty() { env_key.unwrap_or_default().to_string() } else { conf_key.to_string() }
+}
+
+/// 取出响应里所有 text 块拼起来（跳过 thinking 等块）；服务端返回的错误信息原样带出
+pub(crate) fn parse_anthropic_response(resp: &Value) -> Result<String> {
+    if resp["type"] == "error" {
+        return Err(Error::internal(format!("LLM 返回错误: {}", resp["error"]["message"].as_str().unwrap_or("未知"))));
+    }
+    let text: String = resp["content"].as_array().map(|a| a.iter().filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str()).collect()).unwrap_or_default();
+    if text.is_empty() {
+        return Err(Error::internal(format!("LLM 响应异常: {resp}")));
+    }
+    Ok(text)
+}
+
+impl Llm for AnthropicLlm {
+    fn chat(&self, system: &str, user: &str) -> Result<String> {
+        let env = std::env::var("ANTHROPIC_API_KEY").ok().or_else(|| std::env::var("ANTHROPIC_AUTH_TOKEN").ok());
+        let key = resolve_anthropic_key(&self.conf.api_key, env.as_deref());
+        let mut req = ureq::post(&anthropic_url(&self.conf.api_base)).set("Content-Type", "application/json").set("anthropic-version", "2023-06-01");
+        if !key.is_empty() {
+            req = req.set("x-api-key", &key);
+        }
+        let resp: Value = match req.send_json(json!({"model": self.conf.model, "max_tokens": 4096, "temperature": 0.1, "system": system,
+            "messages": [{"role": "user", "content": user}]}))
+        {
+            Ok(r) => r.into_json()?,
+            // 4xx/5xx 时服务端通常带 JSON 错误体，读出来比「status code 401」有用
+            Err(ureq::Error::Status(_, r)) => r.into_json().unwrap_or(Value::Null),
+            Err(e) => return Err(Error::internal(format!("LLM 请求失败: {e}"))),
+        };
+        parse_anthropic_response(&resp)
+    }
+}
+
 pub fn build_llm(cfg: &Config) -> Option<Box<dyn Llm>> {
     let c = &cfg.vlm;
     if c.provider.is_empty() || c.api_base.is_empty() || c.model.is_empty() {
         return None;
     }
-    Some(Box::new(OpenAiLlm { conf: c.clone() }))
+    match c.provider.as_str() {
+        "anthropic" => Some(Box::new(AnthropicLlm { conf: c.clone() })),
+        _ => Some(Box::new(OpenAiLlm { conf: c.clone() })),
+    }
 }
 
 /// 从 LLM 回复里抠出 JSON（容忍 ```json 围栏与前后废话）
@@ -318,5 +374,76 @@ mod tests {
     fn json_extraction() {
         assert!(extract_json("好的:\n```json\n[{\"a\":1}]\n```").is_some());
         assert!(extract_json("没有 json").is_none());
+    }
+
+    // ───── Anthropic 原生接口（#4）─────
+    // 为什么单独测：这条路径只有真实服务能最终验证，所以把 URL / 请求体 / 响应解析拆成纯函数，
+    // 再用本地假服务确认真的发出了 `POST /v1/messages` + `x-api-key` + `anthropic-version`。
+    // 错了在 UI 上的样子：配置了 anthropic 的 VLM 却一直静默回退到规则摘要。
+
+    #[test]
+    fn anthropic_url_handles_base_variants() {
+        assert_eq!(anthropic_url("https://api.anthropic.com"), "https://api.anthropic.com/v1/messages");
+        assert_eq!(anthropic_url("https://api.anthropic.com/"), "https://api.anthropic.com/v1/messages");
+        assert_eq!(anthropic_url("https://proxy.example/v1"), "https://proxy.example/v1/messages");
+        assert_eq!(anthropic_url("https://proxy.example/v1/messages"), "https://proxy.example/v1/messages");
+    }
+
+    #[test]
+    fn anthropic_response_joins_text_blocks_and_reports_errors() {
+        let ok = json!({"content": [{"type": "thinking", "thinking": "..."}, {"type": "text", "text": "你好，"}, {"type": "text", "text": "世界"}]});
+        assert_eq!(parse_anthropic_response(&ok).unwrap(), "你好，世界");
+        let err = json!({"type": "error", "error": {"type": "authentication_error", "message": "invalid x-api-key"}});
+        assert!(parse_anthropic_response(&err).unwrap_err().to_string().contains("invalid x-api-key"));
+        assert!(parse_anthropic_response(&json!({"content": []})).is_err());
+    }
+
+    #[test]
+    fn anthropic_key_falls_back_to_environment() {
+        assert_eq!(resolve_anthropic_key("conf-key", Some("env-key")), "conf-key");
+        assert_eq!(resolve_anthropic_key("", Some("env-key")), "env-key");
+        assert_eq!(resolve_anthropic_key("", None), "");
+    }
+
+    #[test]
+    fn anthropic_llm_sends_native_request_to_local_server() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            loop {
+                let n = sock.read(&mut tmp).unwrap();
+                buf.extend_from_slice(&tmp[..n]);
+                let text = String::from_utf8_lossy(&buf).to_string();
+                if let Some(pos) = text.find("\r\n\r\n") {
+                    let len: usize = text.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse().unwrap())).unwrap_or(0);
+                    if buf.len() >= pos + 4 + len {
+                        break;
+                    }
+                }
+            }
+            let body = r#"{"content":[{"type":"text","text":"{\"abstract\":\"好\"}"}]}"#;
+            write!(sock, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+            String::from_utf8_lossy(&buf).to_string()
+        });
+        let llm = AnthropicLlm {
+            conf: ModelConf { provider: "anthropic".into(), model: "claude-sonnet-5-5".into(), api_base: format!("http://127.0.0.1:{port}"), api_key: "test-key".into(), dimension: 0 },
+        };
+        let out = llm.chat("系统提示", "用户问题").unwrap();
+        assert_eq!(out, "{\"abstract\":\"好\"}");
+        let req = server.join().unwrap();
+        let lower = req.to_ascii_lowercase();
+        assert!(req.starts_with("POST /v1/messages "), "{req}");
+        assert!(lower.contains("x-api-key: test-key"), "{req}");
+        assert!(lower.contains("anthropic-version: 2023-06-01"), "{req}");
+        let body: Value = serde_json::from_str(&req[req.find("\r\n\r\n").unwrap() + 4..]).unwrap();
+        assert_eq!(body["model"], "claude-sonnet-5-5");
+        assert_eq!(body["system"], "系统提示");
+        assert_eq!(body["messages"][0]["role"], "user");
+        assert_eq!(body["messages"][0]["content"], "用户问题");
+        assert!(body["max_tokens"].as_u64().unwrap() > 0);
     }
 }

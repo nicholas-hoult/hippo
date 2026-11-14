@@ -31,7 +31,7 @@ pub struct StorageConf {
 #[serde(default)]
 #[derive(Default)]
 pub struct ModelConf {
-    /// embedding: hash | local（进程内 bge 模型）| openai（OpenAI 兼容：OpenAI / Ollama / 火山 Ark ...）；vlm: 空 | openai
+    /// embedding: hash | local（进程内 bge 模型）| openai（OpenAI 兼容：OpenAI / Ollama / 火山 Ark ...）；vlm: 空 | openai（OpenAI 兼容）| anthropic（原生 Messages API，api_key 留空则读 ANTHROPIC_API_KEY）
     pub provider: String,
     pub model: String,
     pub api_base: String,
