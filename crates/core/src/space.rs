@@ -760,7 +760,7 @@ mod tests {
         assert_eq!(s.require(a).unwrap().abstract_, "LLM摘要");
         assert_eq!(s.require(a).unwrap().overview, "LLM概览");
         assert!(vector_rows(&s, a) > 0, "向量应被重建");
-        assert!(s.index.read().unwrap().len() > 0, "内存索引应被重建");
+        assert!(!s.index.read().unwrap().is_empty(), "内存索引应被重建");
         let dir = s.require("hippo://resources/kb").unwrap();
         assert_ne!(dir.abstract_, "STALE");
         assert!(dir.abstract_.contains("LLM摘要"), "目录摘要应由子节点摘要重新汇总: {}", dir.abstract_);

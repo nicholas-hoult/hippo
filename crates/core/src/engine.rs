@@ -43,17 +43,22 @@ impl Engine {
     pub fn open(cfg: Config) -> Result<Arc<Engine>> {
         let ws = cfg.workspace();
         std::fs::create_dir_all(&ws)?;
-        Self::build(cfg, Some(ws))
+        Self::build(cfg, Some(ws), None)
     }
 
     /// 纯内存（测试）
     pub fn in_memory(cfg: Config) -> Result<Arc<Engine>> {
-        Self::build(cfg, None)
+        Self::build(cfg, None, None)
     }
 
-    fn build(cfg: Config, workspace: Option<PathBuf>) -> Result<Arc<Engine>> {
+    /// 纯内存 + 指定 LLM（测试用脚本化模型，或嵌入方自带模型客户端）
+    pub fn in_memory_with_llm(cfg: Config, llm: Arc<dyn Llm>) -> Result<Arc<Engine>> {
+        Self::build(cfg, None, Some(llm))
+    }
+
+    fn build(cfg: Config, workspace: Option<PathBuf>, llm_override: Option<Arc<dyn Llm>>) -> Result<Arc<Engine>> {
         let emb: Arc<dyn Embedder> = Arc::from(build_embedder(&cfg)?);
-        let llm: Option<Arc<dyn Llm>> = build_llm(&cfg).map(Arc::from);
+        let llm: Option<Arc<dyn Llm>> = llm_override.or_else(|| build_llm(&cfg).map(Arc::from));
         let tenants = Tenants::open(workspace.as_ref().map(|w| w.join("tenants.json")))?;
         Ok(Arc::new(Engine { cfg: Arc::new(cfg), tenants, emb, llm, spaces: Mutex::new(HashMap::new()), tasks: Mutex::new(HashMap::new()), workspace }))
     }

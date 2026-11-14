@@ -1,7 +1,9 @@
 //! hippo-server：HTTP 服务。`POST /api/v1/<op>` 调用内核 RPC，响应 {status, result|error}。
 //!
 //!   hippo-server init          写出默认 ~/.hippo/hippo.conf
-//!   hippo-server [--host H] [--port P]
+//!   hippo-server [--host H] [--port P] [--with-bot]
+//!
+//! `--with-bot` 打开内置 Bot：`POST /api/v1/bot/chat` 与网页 `GET /bot`。
 
 use serde_json::{Value, json};
 use std::io::Read;
@@ -91,16 +93,30 @@ fn respond(req: tiny_http::Request, status: u16, body: Value) {
     let _ = req.respond(r);
 }
 
-fn handle(engine: Arc<Engine>, mut req: tiny_http::Request) {
+const BOT_PAGE: &str = include_str!("bot.html");
+
+fn handle(engine: Arc<Engine>, with_bot: bool, mut req: tiny_http::Request) {
     let url = req.url().to_string();
     let (path, query) = url.split_once('?').unwrap_or((&url, ""));
     if path == "/health" || path == "/ready" {
         return respond(req, 200, json!({"status": "ok"}));
     }
+    if path == "/bot" || path == "/bot/" {
+        if !with_bot {
+            return respond(req, 404, json!({"status": "error", "error": {"code": "NOT_FOUND", "message": "Bot 未启用，请用 --with-bot 启动服务"}}));
+        }
+        let mut r = tiny_http::Response::from_string(BOT_PAGE);
+        r.add_header(tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"text/html; charset=utf-8"[..]).unwrap());
+        let _ = req.respond(r);
+        return;
+    }
     let Some(op) = path.strip_prefix("/api/v1/") else {
         return respond(req, 404, json!({"status": "error", "error": {"code": "NOT_FOUND", "message": "未知路径"}}));
     };
     let op = op.trim_matches('/').replace('/', ".");
+    if op == "bot.chat" && !with_bot {
+        return respond(req, 404, json!({"status": "error", "error": {"code": "NOT_FOUND", "message": "Bot 未启用，请用 --with-bot 启动服务"}}));
+    }
     let ctx = match authenticate(&engine, &req) {
         Ok(c) => c,
         Err(e) => return respond(req, e.http_status(), json!({"status": "error", "error": {"code": e.code, "message": e.msg}})),
@@ -140,15 +156,16 @@ fn main() {
         return;
     }
     let mut cfg = Config::load().expect("读取配置失败");
+    let mut with_bot = false;
     while !args.is_empty() {
         match args.remove(0).as_str() {
             "--host" if !args.is_empty() => cfg.server.host = args.remove(0),
             "--port" if !args.is_empty() => cfg.server.port = args.remove(0).parse().expect("端口不合法"),
             "--help" | "-h" => {
-                println!("用法: hippo-server [init] [--host H] [--port P]");
+                println!("用法: hippo-server [init] [--host H] [--port P] [--with-bot]");
                 return;
             }
-            "--with-bot" => eprintln!("提示: --with-bot（内置 Bot）未实现，已忽略"),
+            "--with-bot" => with_bot = true,
             other => {
                 eprintln!("未知参数: {other}");
                 std::process::exit(2);
@@ -163,11 +180,14 @@ fn main() {
         std::process::exit(1);
     });
     println!("hippo-server 监听 http://{addr}（embedding: {}，VLM: {}）", engine.embedding_signature(), if engine.has_llm() { "是" } else { "否" });
+    if with_bot {
+        println!("内置 Bot 已启用: http://{addr}/bot{}", if engine.has_llm() { "" } else { "（未配置 VLM，只会返回检索到的资料）" });
+    }
     if open_mode {
         println!("警告: 未配置 root_api_key，当前无鉴权，仅限本机使用。运行 `hippo-server init` 生成配置。");
     }
     for req in server.incoming_requests() {
         let e = engine.clone();
-        std::thread::spawn(move || handle(e, req));
+        std::thread::spawn(move || handle(e, with_bot, req));
     }
 }

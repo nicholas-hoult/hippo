@@ -190,6 +190,16 @@ enum Cmd {
         #[arg(long)]
         session: Option<String>,
     },
+    /// 内置 Bot：模型自己决定检索 / 读文件 / 列目录，再回答（没配 VLM 时只展示检索到的资料）
+    Bot {
+        /// 问题
+        message: String,
+        #[arg(long)]
+        session: Option<String>,
+        /// 最多调用几次工具（1～8）
+        #[arg(long, default_value_t = 4)]
+        max_steps: u32,
+    },
     /// 等待后台任务结束
     Wait {
         #[arg(long, default_value_t = 60)]
@@ -463,6 +473,22 @@ fn run(cli: Cli, be: &Backend) -> hippo_core::Result<(Value, String)> {
         Cmd::Reindex => {
             let v = c("system.reindex", json!({"wait": true}))?;
             let h = format!("已重建 {} 个节点\n", v["reindexed"]);
+            (v, h)
+        }
+        Cmd::Bot { message, session, max_steps } => {
+            let v = c("bot.chat", json!({"message": message, "session_id": session, "max_steps": max_steps}))?;
+            let mut h = String::new();
+            for st in v["steps"].as_array().into_iter().flatten() {
+                h.push_str(&format!("· {} {}\n", st["action"].as_str().unwrap_or(""), st["input"]));
+            }
+            match v["answer"].as_str() {
+                Some(a) => h.push_str(&format!("\n{a}\n")),
+                None => h.push_str("\n(未配置 VLM，只列出检索到的资料)\n"),
+            }
+            for u in v["sources"].as_array().into_iter().flatten() {
+                h.push_str(&format!("  引用 {}\n", u.as_str().unwrap_or("")));
+            }
+            h.push_str(&format!("\n会话: {}（--session 继续）\n", v["session_id"].as_str().unwrap_or("")));
             (v, h)
         }
         Cmd::Compile { uri } => {

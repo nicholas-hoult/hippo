@@ -409,6 +409,16 @@ pub fn call(engine: &Arc<Engine>, ctx: &Ctx, op: &str, a: &Value) -> Result<Valu
             Ok(json!({"answer": answer, "contexts": serde_json::to_value(res)?}))
         }
 
+        // ── 内置 Bot：能用工具查资料的 Agent（服务端需 --with-bot 才对外开放）──
+        "bot.chat" => {
+            let msg = req(a, "message")?;
+            let sid = s(a, "session_id");
+            if let Some(id) = sid {
+                check_session(&sp, ctx, id)?;
+            }
+            crate::bot::run(engine, ctx, &sp, msg, sid, num(a, "max_steps", 4).clamp(1, 8))
+        }
+
         // ── 打包 ──
         "pack.export" => {
             let u = uri_arg(ctx, a, "uri")?;

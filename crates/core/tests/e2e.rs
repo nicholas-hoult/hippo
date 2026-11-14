@@ -260,3 +260,34 @@ fn compile_op_rebuilds_subtree() {
     // 不存在的目录
     assert!(api::call(&e, &c, "compile", &json!({"uri": "hippo://resources/none"})).is_err());
 }
+
+/// bot.chat：走 api::call，验证多步工具调用、续接会话、不能用别人的会话。
+/// 错了的样子：Bot 每轮都像第一次见面（没带上会话），或能往别人的会话里写消息。
+#[test]
+fn bot_chat_op_continues_session_and_guards_owner() {
+    use hippo_core::embed::Llm;
+    use std::sync::Mutex;
+    struct Script(Mutex<Vec<String>>);
+    impl Llm for Script {
+        fn chat(&self, _s: &str, _u: &str) -> hippo_core::Result<String> {
+            Ok(self.0.lock().unwrap().remove(0))
+        }
+    }
+    let replies = [r#"{"action":"find","query":"红烧肉"}"#, r#"{"action":"answer","text":"五花肉加冰糖"}"#, r#"{"action":"answer","text":"小火慢炖一小时"}"#];
+    let llm = Script(Mutex::new(replies.iter().map(|s| s.to_string()).collect()));
+    let e = Engine::in_memory_with_llm(Config::offline_default(), Arc::new(llm)).unwrap();
+    let c = Ctx::local();
+    seed(&e, &c);
+    let r1 = call(&e, &c, "bot.chat", json!({"message": "红烧肉怎么做"}));
+    assert_eq!(r1["answer"], "五花肉加冰糖", "{r1}");
+    let sid = r1["session_id"].as_str().unwrap().to_string();
+    let r2 = call(&e, &c, "bot.chat", json!({"message": "炖多久", "session_id": sid}));
+    assert_eq!(r2["session_id"], sid.as_str());
+    let got = call(&e, &c, "sessions.get", json!({"session_id": sid}));
+    assert!(got.to_string().contains("炖多久") && got.to_string().contains("红烧肉怎么做"), "{got}");
+    // 普通用户不能碰别人的会话
+    let eve = Ctx { account: "default".into(), user: "eve".into(), agent: "a".into(), role: Role::User };
+    assert!(api::call(&e, &eve, "bot.chat", &json!({"message": "x", "session_id": sid})).is_err());
+    // 缺参数
+    assert!(api::call(&e, &c, "bot.chat", &json!({})).is_err());
+}

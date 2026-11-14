@@ -1,5 +1,6 @@
 //! hippo 内核：Agent 上下文数据库。
 pub mod api;
+pub mod bot;
 pub mod config;
 pub mod doc;
 pub mod embed;
