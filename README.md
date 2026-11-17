@@ -1,6 +1,6 @@
 # hippo
 
-给 AI Agent 用的上下文数据库（hippo:// 文件系统范式），Rust 实现，附 GPUI 桌面客户端。
+给 AI Agent 用的上下文数据库，Rust 实现，附 GPUI 桌面客户端。
 
 把 Agent 需要的知识、记忆、技能统一放进一棵 `hippo://` 文件系统树；每个节点有三层内容：
 **L0 摘要**（一句话）、**L1 概览**、**L2 正文**；检索时先在目录层级里递归下钻，再按需读正文。
@@ -39,7 +39,7 @@ HTTP：`POST /api/v1/<op>`（如 `search.find`），头 `X-API-Key`，响应 `{s
 
 ## 配置 `~/.hippo/hippo.conf`
 
-默认离线可用（`hash` embedding，只有词面相似度）。要语义检索请配 OpenAI 兼容的 embedding，要更好的摘要/记忆提取请配 `vlm`：
+默认使用内置的本地 embedding 模型（bge-small-zh-v1.5，fastembed 纯 Rust 后端，离线可用）；也可以改用 OpenAI 兼容的 embedding。要更好的摘要 / 记忆提取请配 `vlm`（OpenAI 兼容接口或 Anthropic Messages API）：
 
 ```json
 {
@@ -50,8 +50,19 @@ HTTP：`POST /api/v1/<op>`（如 `search.find`），头 `X-API-Key`，响应 `{s
 
 Ollama / 火山 Ark 同样走 OpenAI 兼容接口。换 embedding 模型后启动时自动重建向量。
 
-## 与同类产品的差异
+## 其他能力
 
-- 存储是 SQLite + 自写 HNSW，不兼容其数据格式；
-- 无 VLM 时摘要和记忆提取退化为规则，质量低于官方；
-- 未实现：内置 Bot（`--with-bot`）、`hippo compile`、PDF/Office 解析、Python/Go/TS SDK。
+- `hippo compile`：重建子树的 L0/L1 与向量，并刷新目录摘要
+- 导入 PDF 与 Office（docx / pptx / xlsx）时提取正文
+- 内置 Bot：`hippo-server --with-bot` 后提供 `POST /api/v1/bot/chat` 与网页 `/bot`
+- SDK：`sdk/python`、`sdk/typescript`（HTTP API 的薄封装）
+
+## 已知局限
+
+- 存储是 SQLite + 自写 HNSW，数据量很大时还没做过压测；
+- 没有配置 VLM 时，摘要和记忆提取退化为规则，质量明显下降；
+- 早期版本（0.1），只在 macOS 上开发和测试。
+
+## 许可
+
+MIT 或 Apache-2.0 双协议，任选其一（见 `LICENSE-MIT`、`LICENSE-APACHE`）。
