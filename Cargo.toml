@@ -3,6 +3,9 @@ resolver = "2"
 members = ["crates/core", "crates/cli", "crates/app"]
 
 [workspace.package]
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/nicholas-hoult/hippo"
+authors = ["hoult"]
 edition = "2024"
 version = "0.1.0"
 publish = false

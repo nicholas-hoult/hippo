@@ -1,6 +1,9 @@
 [package]
 name = "hippo_core"
 edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
 version.workspace = true
 publish.workspace = true
 description = "hippo 内核：hippo:// 上下文文件系统、向量索引、分层检索、会话与记忆"
