@@ -126,6 +126,14 @@ pub fn step_selection(uris: &[String], current: Option<&str>, delta: i32) -> Opt
     })
 }
 
+/// Ctrl+Tab 切标签：从 `active` 走 `delta` 个，首尾回绕；少于两个标签时不切换。
+pub fn cycle_tab(active: usize, count: usize, delta: i32) -> Option<usize> {
+    if count < 2 {
+        return None;
+    }
+    Some((active as i64 + delta as i64).rem_euclid(count as i64) as usize)
+}
+
 // ---------- 渲染：把 Entry 变成 gpui-kit 的菜单项 ----------
 fn label(a: Act) -> &'static str {
     match a {
@@ -293,6 +301,15 @@ impl Workbench {
         }
     }
 
+    /// Ctrl+Tab / Ctrl+Shift+Tab：循环切换标签
+    pub fn cycle_tab(&mut self, delta: i32, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(i) = cycle_tab(self.active, self.tabs.len(), delta) {
+            self.active = i;
+            window.focus(&self.focus, cx);
+            cx.notify();
+        }
+    }
+
     // ---------- 键盘：目录树 ----------
     fn tree_selected_node(&self) -> Option<Node> {
         self.tree.selected.as_deref().and_then(|u| self.tree.find(u)).cloned()
@@ -392,5 +409,16 @@ mod tests {
         assert_eq!(step_selection(&u, None, -1), Some(2));
         assert_eq!(step_selection(&u, Some("不存在"), 1), Some(0));
         assert_eq!(step_selection(&[], Some("a"), 1), None);
+    }
+
+    #[core::prelude::v1::test]
+    fn cycle_tab_wraps_around_both_ways() {
+        assert_eq!(cycle_tab(0, 3, 1), Some(1));
+        assert_eq!(cycle_tab(2, 3, 1), Some(0));
+        assert_eq!(cycle_tab(0, 3, -1), Some(2));
+        assert_eq!(cycle_tab(1, 3, -1), Some(0));
+        // 只有一个或没有标签时不切换
+        assert_eq!(cycle_tab(0, 1, 1), None);
+        assert_eq!(cycle_tab(0, 0, 1), None);
     }
 }

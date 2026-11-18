@@ -104,6 +104,25 @@ pub fn run(window: AnyWindowHandle, wb: Entity<Workbench>, dir: String, cx: &mut
         });
         wait(2000).await;
         shot("04-search-result", cx);
+        // Ctrl+Tab / Ctrl+Shift+Tab 走真实按键派发：此时有两个标签（a.md、检索），当前在检索（1）
+        let active = |cx: &mut AsyncApp| cx.update_window(window, |_, _, cx| wb.read(cx).active).unwrap_or(99);
+        let press = |keys: &'static str, cx: &mut AsyncApp| {
+            let k = Keystroke::parse(keys).unwrap();
+            let _ = cx.update_window(window, |_, window, cx| window.dispatch_keystroke(k, cx));
+        };
+        let start = active(cx);
+        press("ctrl-shift-tab", cx);
+        wait(300).await;
+        let prev = active(cx);
+        press("ctrl-tab", cx);
+        wait(300).await;
+        let next = active(cx);
+        press("ctrl-tab", cx);
+        wait(300).await;
+        let next2 = active(cx);
+        press("ctrl-shift-tab", cx);
+        wait(300).await;
+        eprintln!("切标签：起始 {start}；ctrl-shift-tab → {prev}；ctrl-tab → {next}；ctrl-tab → {next2}；ctrl-shift-tab → {}", active(cx));
         // 检索结果行右键（结果表第一行）
         right_click(400., 310., cx);
         wait(600).await;

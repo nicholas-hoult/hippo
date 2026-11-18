@@ -25,7 +25,7 @@ use crate::util::parent_uri;
 use crate::viewer::ViewerTab;
 use crate::worker::{Backend, Event, Tag};
 
-actions!(hippo, [FocusSearch, RefreshTree, CloseTab, CloseModal]);
+actions!(hippo, [FocusSearch, RefreshTree, CloseTab, CloseModal, NextTab, PrevTab]);
 
 pub fn bind_keys(cx: &mut gpui_kit::App) {
     crate::menu::bind_tree_keys(cx);
@@ -33,6 +33,8 @@ pub fn bind_keys(cx: &mut gpui_kit::App) {
         KeyBinding::new("cmd-k", FocusSearch, None),
         KeyBinding::new("cmd-r", RefreshTree, None),
         KeyBinding::new("cmd-w", CloseTab, None),
+        KeyBinding::new("ctrl-tab", NextTab, None),
+        KeyBinding::new("ctrl-shift-tab", PrevTab, None),
         KeyBinding::new("escape", CloseModal, None),
     ]);
 }
@@ -97,7 +99,8 @@ pub struct Workbench {
     pub watches: Vec<Watch>,
     last_poll: Instant,
     dark: bool,
-    focus: FocusHandle,
+    /// 工作台根节点的焦点：切标签后输入框会消失，把焦点收回根节点，全局快捷键才继续可用
+    pub focus: FocusHandle,
     /// 目录树的焦点：树获得焦点时上下键 / 回车 / Delete / F2 才生效
     pub tree_focus: FocusHandle,
     /// 目录树列表的滚动句柄：键盘移动选中项时用它把选中行滚进视野
@@ -519,6 +522,8 @@ impl Render for Workbench {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &CloseTab, _, cx| this.close_tab(this.active, false, cx)))
+            .on_action(cx.listener(|this, _: &NextTab, w, cx| this.cycle_tab(1, w, cx)))
+            .on_action(cx.listener(|this, _: &PrevTab, w, cx| this.cycle_tab(-1, w, cx)))
             .on_action(cx.listener(|this, _: &CloseModal, _, cx| {
                 if !matches!(this.modal, Modal::None) {
                     this.modal = Modal::None;
