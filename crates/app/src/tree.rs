@@ -223,7 +223,7 @@ impl Workbench {
                     .min_h_0()
                     .flex()
                     .flex_col()
-                    .child(uniform_list("tree", n, cx.processor(move |this, range: std::ops::Range<usize>, _w, cx| range.map(|i| this.render_tree_row(i, &rows[i], cx)).collect::<Vec<_>>())).flex_1().px_1())
+                    .child(uniform_list("tree", n, cx.processor(move |this, range: std::ops::Range<usize>, _w, cx| range.map(|i| this.render_tree_row(i, &rows[i], cx)).collect::<Vec<_>>())).track_scroll(&self.tree_scroll).flex_1().px_1())
                     .context_menu(crate::menu::menu_builder(crate::menu::blank_entries(), crate::menu::dispatcher(cx.entity(), |this, act, w, cx| this.blank_act(act, w, cx))))
                     .into_any_element()
             })

@@ -80,6 +80,16 @@ pub fn run(window: AnyWindowHandle, wb: Entity<Workbench>, dir: String, cx: &mut
         shot("12-copy-toast", cx);
         dismiss(cx);
         wait(300).await;
+        // 键盘在目录树里连续下移 30 行：选中行应被滚进视野（需要数据里文件够多，超出一屏）
+        let _ = cx.update_window(window, |_, _, cx| {
+            wb.update(cx, |w, cx| {
+                for _ in 0..30 {
+                    w.tree_key_step(1, cx);
+                }
+            })
+        });
+        wait(800).await;
+        shot("14-tree-keyboard-scroll", cx);
         let _ = cx.update_window(window, |_, window, cx| wb.update(cx, |w, cx| w.open_search(window, cx)));
         wait(800).await;
         shot("03-search-empty", cx);

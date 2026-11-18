@@ -302,6 +302,9 @@ impl Workbench {
         let uris: Vec<String> = crate::tree::flatten(&self.tree).into_iter().map(|r| r.node.uri).collect();
         if let Some(i) = step_selection(&uris, self.tree.selected.as_deref(), delta) {
             self.tree.selected = Some(uris[i].clone());
+            // 向下走时选中行贴底，向上走时贴顶；已在视野内则不滚动
+            let strategy = if delta < 0 { ScrollStrategy::Top } else { ScrollStrategy::Bottom };
+            self.tree_scroll.scroll_to_item(i, strategy);
             cx.notify();
         }
     }

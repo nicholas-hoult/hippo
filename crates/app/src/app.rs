@@ -100,6 +100,8 @@ pub struct Workbench {
     focus: FocusHandle,
     /// 目录树的焦点：树获得焦点时上下键 / 回车 / Delete / F2 才生效
     pub tree_focus: FocusHandle,
+    /// 目录树列表的滚动句柄：键盘移动选中项时用它把选中行滚进视野
+    pub tree_scroll: UniformListScrollHandle,
     _poll: Task<()>,
 }
 
@@ -135,6 +137,7 @@ impl Workbench {
             dark,
             focus: cx.focus_handle(),
             tree_focus: cx.focus_handle(),
+            tree_scroll: UniformListScrollHandle::new(),
             _poll: poll,
         }
     }
