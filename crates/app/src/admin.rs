@@ -35,7 +35,7 @@ pub fn status_items(s: &Value) -> Vec<(&'static str, String)> {
         ("记忆文件", n("memories")),
         ("关联数", n("relations")),
         ("占用", s["bytes"].as_u64().map(fmt_size).unwrap_or_else(|| "-".into())),
-        ("Embedding", s["embedding"].as_str().unwrap_or("-").to_string()),
+        ("Embedding", crate::util::embedding_label(s)),
         ("VLM", if s["vlm"].as_bool().unwrap_or(false) { "已配置" } else { "未配置" }.to_string()),
         ("运行中任务", n("running_tasks")),
         ("账户 / 用户", format!("{} / {} ({})", s["account"].as_str().unwrap_or("-"), s["user"].as_str().unwrap_or("-"), s["role"].as_str().unwrap_or("-"))),

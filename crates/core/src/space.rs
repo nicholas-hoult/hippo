@@ -282,7 +282,7 @@ impl Space {
         drop(c);
         let idx = self.index.read().unwrap();
         Ok(json!({"files": files, "dirs": dirs, "bytes": bytes, "memories": mem, "relations": rel,
-            "vectors": idx.len(), "embedding": self.emb.signature(), "vlm": self.llm.is_some()}))
+            "vectors": idx.len(), "embedding": self.emb.signature(), "embedding_state": self.emb.status().0, "embedding_error": self.emb.status().1, "vlm": self.llm.is_some()}))
     }
 
     // ───────── 写 ─────────

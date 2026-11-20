@@ -2,6 +2,18 @@
 
 use serde_json::Value;
 
+/// 状态栏 / 管理页里 embedding 的显示：本地模型首次要下载，要让用户看到它在做什么。
+/// 旧服务端没有 `embedding_state` 字段时按就绪显示。
+pub fn embedding_label(status: &Value) -> String {
+    let sig = status["embedding"].as_str().unwrap_or("?");
+    match status["embedding_state"].as_str().unwrap_or("ready") {
+        "loading" => format!("{sig} · 正在下载 / 加载模型…"),
+        "failed" => format!("{sig} · 加载失败，下次使用会重试"),
+        "pending" => format!("{sig} · 尚未加载"),
+        _ => sig.to_string(),
+    }
+}
+
 /// URI 的父级；`hippo://` 没有父级
 pub fn parent_uri(uri: &str) -> Option<String> {
     let rest = uri.strip_prefix("hippo://")?;
@@ -63,6 +75,20 @@ pub fn one_line(s: &str, n: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // 为什么单独测：本地模型首次要下载约 100MB。状态栏如果一直只显示 "local:bge…" 却不说在下载，
+    // 用户会以为导入卡死了；失败时更要明确提示，而不是静默。
+    #[core::prelude::v1::test]
+    fn embedding_label_tells_users_what_the_model_is_doing() {
+        let st = |state: &str, err: &str| serde_json::json!({"embedding": "local:bge-small-zh:512", "embedding_state": state, "embedding_error": err});
+        assert_eq!(embedding_label(&st("ready", "")), "local:bge-small-zh:512");
+        assert_eq!(embedding_label(&st("loading", "")), "local:bge-small-zh:512 · 正在下载 / 加载模型…");
+        assert_eq!(embedding_label(&st("failed", "timeout")), "local:bge-small-zh:512 · 加载失败，下次使用会重试");
+        assert_eq!(embedding_label(&st("pending", "")), "local:bge-small-zh:512 · 尚未加载");
+        // 旧服务端没有 embedding_state 字段：按就绪显示，不误报
+        assert_eq!(embedding_label(&serde_json::json!({"embedding": "hash:512"})), "hash:512");
+        assert_eq!(embedding_label(&serde_json::json!({})), "?");
+    }
 
     #[core::prelude::v1::test]
     fn parent_and_join() {

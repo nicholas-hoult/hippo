@@ -102,6 +102,14 @@ impl Engine {
         self.emb.signature()
     }
 
+    /// 后台预热 embedding 模型（本地模型首次要下载约 100MB）：长驻进程（GUI / 服务端）启动时调用，
+    /// 免得到第一次导入才开始等；CLI 短命令不要调。失败不报错，原因在 `system.status` 的
+    /// `embedding_state` / `embedding_error` 里，下次真正使用时还会自动重试
+    pub fn warm_up(&self) {
+        let emb = self.emb.clone();
+        std::thread::spawn(move || emb.warm_up());
+    }
+
     /// 起后台任务，立即返回 task_id
     pub fn spawn_task(self: &Arc<Self>, kind: &str, f: impl FnOnce() -> Result<Value> + Send + 'static) -> String {
         let id = gen_id("task_");

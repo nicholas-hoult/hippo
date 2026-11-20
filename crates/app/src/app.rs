@@ -462,7 +462,7 @@ impl Workbench {
                 d.child(stat("文件", s["files"].to_string()))
                     .child(stat("目录", s["dirs"].to_string()))
                     .child(stat("向量", s["vectors"].to_string()))
-                    .child(stat("embedding", s["embedding"].as_str().unwrap_or("?").to_string()))
+                    .child(stat("embedding", crate::util::embedding_label(&s)))
                     .child(stat("VLM", if s["vlm"].as_bool().unwrap_or(false) { "已配置" } else { "未配置" }.to_string()))
             })
             .child(div().flex_1())

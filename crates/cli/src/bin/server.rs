@@ -175,6 +175,7 @@ fn main() {
     let addr = format!("{}:{}", cfg.server.host, cfg.server.port);
     let open_mode = cfg.server.root_api_key.is_empty();
     let engine = Engine::open(cfg).expect("引擎启动失败");
+    engine.warm_up();
     let server = tiny_http::Server::http(&addr).unwrap_or_else(|e| {
         eprintln!("监听 {addr} 失败: {e}");
         std::process::exit(1);

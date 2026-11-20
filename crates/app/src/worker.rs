@@ -72,6 +72,9 @@ impl Backend {
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let r = Config::load().and_then(Engine::open).map_err(|e| e.to_string());
+            if let Ok(e) = &r {
+                e.warm_up(); // 打开应用就开始下载 / 加载本地模型，不等到第一次导入
+            }
             let _ = tx.send(Event::Engine(r));
         });
     }
