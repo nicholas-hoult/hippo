@@ -90,6 +90,29 @@ pub fn run(window: AnyWindowHandle, wb: Entity<Workbench>, dir: String, cx: &mut
         });
         wait(800).await;
         shot("14-tree-keyboard-scroll", cx);
+        // 把文件拖进窗口（合成 Entered / Pending / Submit 三段真实的拖放事件）：应弹出导入对话框并填好路径
+        let drop_dir = std::env::temp_dir().join("hippo-drop-demo");
+        let _ = std::fs::create_dir_all(&drop_dir);
+        let drop_file = drop_dir.join("拖入的笔记.md");
+        let _ = std::fs::write(&drop_file, "# 拖入的笔记\n这是从 Finder 拖进来的文件");
+        let pos = point(px(900.), px(500.));
+        let paths = ExternalPaths(std::iter::once(drop_file.clone()).collect());
+        for ev in [FileDropEvent::Entered { position: pos, paths }, FileDropEvent::Pending { position: pos }, FileDropEvent::Submit { position: pos }] {
+            let _ = cx.update_window(window, |_, window, cx| window.dispatch_event(PlatformInput::FileDrop(ev), cx));
+            wait(150).await;
+        }
+        wait(600).await;
+        let state = cx.update_window(window, |_, _, cx| {
+            let w = wb.read(cx);
+            match &w.modal {
+                crate::app::Modal::Import(f) => Some(f.path.read(cx).value().to_string()),
+                _ => None,
+            }
+        });
+        eprintln!("拖入后：导入对话框路径 = {:?}", state.ok().flatten());
+        shot("15-drop-import", cx);
+        let _ = cx.update_window(window, |_, _, cx| wb.update(cx, |w, cx| { w.modal = crate::app::Modal::None; cx.notify(); }));
+        wait(300).await;
         let _ = cx.update_window(window, |_, window, cx| wb.update(cx, |w, cx| w.open_search(window, cx)));
         wait(800).await;
         shot("03-search-empty", cx);

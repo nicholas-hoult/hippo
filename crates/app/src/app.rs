@@ -516,6 +516,7 @@ impl Render for Workbench {
             .text_color(theme.foreground)
             .font_family(theme.font_family.clone())
             .text_size(px(13.))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, w, cx| this.import_dropped(paths.paths(), w, cx)))
             .on_action(cx.listener(|this, _: &FocusSearch, w, cx| this.open_search(w, cx)))
             .on_action(cx.listener(|this, _: &RefreshTree, _, cx| {
                 this.tree_refresh();
