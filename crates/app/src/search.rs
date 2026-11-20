@@ -38,6 +38,30 @@ impl Mode {
     }
 }
 
+/// 空结果时的说明：区分「库是空的」「语义没命中」「grep / glob 没匹配」，并给出下一步。
+/// `vectors` 是库里的向量数（还没拿到状态时为 None）；grep / glob 不依赖向量，不看它
+pub fn empty_text(mode: Mode, scope: &str, vectors: Option<u64>) -> String {
+    let scoped = if scope.is_empty() { String::new() } else { format!("（范围：{scope}）") };
+    match mode {
+        Mode::Find | Mode::Search => match vectors {
+            Some(0) => "库里还没有内容，先导入一些资源再检索".to_string(),
+            Some(_) => format!("没有匹配的结果{scoped}。试试换个说法、放宽范围，或改用 grep 做精确匹配"),
+            None => format!("没有匹配的结果{scoped}"),
+        },
+        Mode::Grep => format!("没有匹配的行{scoped}。grep 按正则匹配、不区分大小写，特殊字符（如 . ( [）需要转义"),
+        Mode::Glob => format!("没有匹配的路径{scoped}。模式写法如 **/*.md、hippo://resources/*/readme*"),
+    }
+}
+
+/// 检索进行中的提示：本地模型还在下载 / 加载时，查询要先等它，得说清楚在等什么
+pub fn searching_text(embedding_state: &str) -> String {
+    if embedding_state == "loading" {
+        "检索中…（正在下载 / 加载本地模型，首次使用需要几十秒，请稍候）".to_string()
+    } else {
+        "检索中…".to_string()
+    }
+}
+
 pub const CTX_TYPES: [(&str, &str); 4] = [("全部", ""), ("resource", "resource"), ("memory", "memory"), ("skill", "skill")];
 
 #[derive(Default, Debug, PartialEq)]
@@ -157,6 +181,8 @@ pub struct SearchTab {
     pub table: Entity<TableState<ResultDelegate>>,
     pub mode: Mode,
     pub run_mode: Mode,
+    /// 本次检索用的范围（空结果提示里要提到）
+    pub run_scope: String,
     pub ctx_type: usize,
     pub include_dirs: bool,
     pub running: Option<Instant>,
@@ -211,6 +237,7 @@ impl Workbench {
                 table,
                 mode: Mode::Find,
                 run_mode: Mode::Find,
+                run_scope: String::new(),
                 ctx_type: 0,
                 include_dirs: false,
                 running: None,
@@ -273,15 +300,20 @@ impl Workbench {
         };
         s.running = Some(Instant::now());
         s.run_mode = s.mode;
+        s.run_scope = scope;
         s.error = None;
-        s.status = "检索中…".into();
+        s.status = String::new(); // 进行中的提示在渲染时按最新的模型状态算
         self.backend.call(Tag::Search, op, a);
+        // 刷新一次状态：本地模型还在加载时，界面要说清楚在等什么；结束后状态栏的向量数也跟着更新
+        self.request_status();
         cx.notify();
     }
 
     pub fn on_search_reply(&mut self, res: Result<Value, String>, cx: &mut Context<Self>) {
+        let vectors = self.status.as_ref().and_then(|st| st["vectors"].as_u64());
         let Some(s) = self.search_mut() else { return };
         let ms = s.running.take().map(|t| t.elapsed().as_millis()).unwrap_or(0);
+        let (run_mode, run_scope) = (s.run_mode, s.run_scope.clone());
         match res {
             Ok(v) => {
                 let p = match s.run_mode {
@@ -292,7 +324,7 @@ impl Workbench {
                 s.status = format!("{} 条结果 · {ms} ms", p.rows.len());
                 s.plan = p.plan.clone();
                 s.table.update(cx, |t, cx| {
-                    t.delegate_mut().load(p, "没有匹配的结果");
+                    t.delegate_mut().load(p, &empty_text(run_mode, &run_scope, vectors));
                     t.refresh(cx);
                 });
             }
@@ -309,7 +341,10 @@ impl Workbench {
         let TabKind::Search(s) = &self.tabs[ix].kind else { return div().into_any_element() };
         let (mode, ctx_type, include_dirs, running) = (s.mode, s.ctx_type, s.include_dirs, s.running.is_some());
         let (query, scope, limit, session, table) = (s.query.clone(), s.scope.clone(), s.limit.clone(), s.session.clone(), s.table.clone());
-        let (status, error, plan) = (s.status.clone(), s.error.clone(), s.plan.clone());
+        let (mut status, error, plan) = (s.status.clone(), s.error.clone(), s.plan.clone());
+        if running {
+            status = searching_text(self.status.as_ref().and_then(|st| st["embedding_state"].as_str()).unwrap_or(""));
+        }
         let semantic = matches!(mode, Mode::Find | Mode::Search);
         v_flex()
             .size_full()
@@ -405,6 +440,29 @@ mod tests {
         assert_eq!(p.rows[1][4], "记忆摘要");
         assert_eq!(p.plan.len(), 1);
         assert_eq!(p.columns.len(), p.rows[0].len());
+    }
+
+    // 为什么单独测：检索页的提示文案决定用户遇到「没结果」「一直转圈」时知道该做什么。
+    // 错了在界面上表现为：库是空的却让用户「换个说法」；本地模型还在下载却只显示「检索中…」。
+    #[core::prelude::v1::test]
+    fn empty_text_explains_why_there_is_nothing() {
+        assert!(empty_text(Mode::Find, "", Some(0)).contains("先导入"), "库里一条向量都没有：应引导去导入，而不是让用户换说法");
+        assert!(empty_text(Mode::Search, "", Some(0)).contains("先导入"));
+        let t = empty_text(Mode::Find, "", Some(120));
+        assert!(t.contains("换个说法") && t.contains("grep"), "语义检索没命中：给出下一步：{t}");
+        let t = empty_text(Mode::Find, "hippo://resources/kb", Some(120));
+        assert!(t.contains("hippo://resources/kb"), "限定了范围时要提醒是在这个范围内搜的：{t}");
+        assert!(empty_text(Mode::Grep, "", Some(0)).contains("正则"), "grep 不依赖向量，库里没向量也不该提示去导入：只说明模式");
+        assert!(empty_text(Mode::Glob, "", Some(120)).contains("**/*.md"), "glob 给出写法示例");
+        assert!(empty_text(Mode::Find, "", None).contains("没有匹配"), "还没拿到状态时退回通用文案");
+    }
+
+    #[core::prelude::v1::test]
+    fn searching_text_mentions_model_download_only_when_relevant() {
+        assert_eq!(searching_text("ready"), "检索中…");
+        assert_eq!(searching_text("pending"), "检索中…");
+        assert!(searching_text("loading").contains("下载") && searching_text("loading").contains("首次"), "模型加载中要说明在等什么");
+        assert_eq!(searching_text(""), "检索中…", "没有状态字段（旧服务端）时不乱说");
     }
 
     #[core::prelude::v1::test]

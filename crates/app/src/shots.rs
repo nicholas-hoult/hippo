@@ -146,6 +146,30 @@ pub fn run(window: AnyWindowHandle, wb: Entity<Workbench>, dir: String, cx: &mut
         press("ctrl-shift-tab", cx);
         wait(300).await;
         eprintln!("切标签：起始 {start}；ctrl-shift-tab → {prev}；ctrl-tab → {next}；ctrl-tab → {next2}；ctrl-shift-tab → {}", active(cx));
+        // 没有结果时的提示：grep 模式搜一个不存在的词
+        let _ = cx.update_window(window, |_, window, cx| {
+            wb.update(cx, |w, cx| {
+                if let Some(s) = w.search_mut() {
+                    s.mode = crate::search::Mode::Grep;
+                    let q = s.query.clone();
+                    q.update(cx, |i, cx| i.set_value("绝对不存在的词zzqq", window, cx));
+                }
+                w.run_search(cx);
+            })
+        });
+        wait(1500).await;
+        shot("04b-search-empty", cx);
+        let _ = cx.update_window(window, |_, window, cx| {
+            wb.update(cx, |w, cx| {
+                if let Some(s) = w.search_mut() {
+                    s.mode = crate::search::Mode::Find;
+                    let q = s.query.clone();
+                    q.update(cx, |i, cx| i.set_value("怎么加速相似度搜索", window, cx));
+                }
+                w.run_search(cx);
+            })
+        });
+        wait(1500).await;
         // 检索结果行右键（结果表第一行）
         right_click(400., 310., cx);
         wait(600).await;
