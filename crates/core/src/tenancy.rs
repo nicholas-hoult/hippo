@@ -119,7 +119,13 @@ fn valid_name(s: &str) -> Result<()> {
 impl Tenants {
     pub fn open(path: Option<PathBuf>) -> Result<Self> {
         let data = match &path {
-            Some(p) => std::fs::read_to_string(p).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
+            Some(p) => match std::fs::read_to_string(p) {
+                Ok(s) if s.trim().is_empty() => Data::default(),
+                // 损坏的文件不能当成空库：否则下一次保存会把所有账号和 key 覆盖掉，无法找回
+                Ok(s) => serde_json::from_str(&s).map_err(|e| Error::internal(format!("账号文件 {} 损坏，拒绝启动以免覆盖：{e}。请修复或移走该文件后重试", p.display())))?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Data::default(),
+                Err(e) => return Err(Error::internal(format!("读取账号文件 {} 失败：{e}", p.display()))),
+            },
             None => Data::default(),
         };
         Ok(Self { path, data: Mutex::new(data) })
@@ -130,7 +136,10 @@ impl Tenants {
             if let Some(dir) = p.parent() {
                 std::fs::create_dir_all(dir)?;
             }
-            std::fs::write(p, serde_json::to_string_pretty(d)?)?;
+            // 先写临时文件再改名：中途崩溃时原文件完好，不会留下半截 JSON
+            let tmp = p.with_extension("json.tmp");
+            std::fs::write(&tmp, serde_json::to_string_pretty(d)?)?;
+            std::fs::rename(&tmp, p)?;
         }
         Ok(())
     }
@@ -244,5 +253,165 @@ mod tests {
         assert!(t.authenticate("bad").is_none());
         t.remove_user("acme", "bob").unwrap();
         assert!(t.authenticate(&bob).is_none());
+    }
+
+    // 为什么补这些：租户文件存着所有账号和 API Key 的哈希，越权判断也在这里。
+    // 错了在使用上表现为：用户读到别人目录、key 重置后旧 key 仍可用、账号文件损坏后
+    // 所有账号被悄悄清空（下一次保存就覆盖原文件，无法找回）。
+
+    fn tmp_dir(name: &str) -> PathBuf {
+        let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let d = std::env::temp_dir().join(format!("hippo-tenancy-test-{}-{n}-{name}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn user_ctx(user: &str) -> Ctx {
+        Ctx { account: "acme".into(), user: user.into(), agent: "bot".into(), role: Role::User }
+    }
+
+    #[test]
+    fn user_scope_has_exact_path_boundaries() {
+        let bob = user_ctx("bob");
+        assert!(bob.can_access("hippo://resources/a/b.md"));
+        assert!(bob.can_access("hippo://user/bob"));
+        assert!(bob.can_access("hippo://agent/bot/skills/x"));
+        assert!(!bob.can_access("hippo://user/bobby/x.md"), "bob 不是 bobby 的前缀授权");
+        assert!(!bob.can_access("hippo://user/alice"));
+        assert!(!bob.can_access("hippo://agent/other"));
+        assert!(!bob.can_access("hippo://"), "根目录本身不可写，只能看见");
+        assert!(bob.can_see("hippo://") && bob.can_see("hippo://user") && bob.can_see("hippo://agent"), "祖先目录要能列出来");
+        assert!(!bob.can_see("hippo://user/alice"), "别人的目录连名字都不能列出");
+        let e = bob.check("hippo://user/alice/x.md").unwrap_err();
+        assert!(e.to_string().contains("无权访问"), "{e}");
+        assert!(bob.check("hippo://resources/x").is_ok());
+    }
+
+    #[test]
+    fn roles_gate_admin_and_root_operations() {
+        let local = Ctx::local();
+        assert!(local.require_root().is_ok() && local.require_admin().is_ok());
+        assert!(local.can_access("hippo://user/anyone/x"), "本地直连等同 root");
+        let admin = Ctx { role: Role::Admin, ..user_ctx("alice") };
+        assert!(admin.require_admin().is_ok());
+        assert!(admin.require_root().is_err(), "admin 不能做 root 才能做的事");
+        assert!(admin.can_access("hippo://user/bob/x"), "admin 能看本 account 全部");
+        let bob = user_ctx("bob");
+        assert!(bob.require_admin().is_err() && bob.require_root().is_err());
+    }
+
+    #[test]
+    fn default_search_scope_excludes_session_and_temp() {
+        let bob = user_ctx("bob");
+        assert_eq!(bob.search_roots(), ["hippo://resources", "hippo://user/bob", "hippo://agent/bot"]);
+        assert!(bob.roots().contains(&"hippo://session".to_string()) && bob.roots().contains(&"hippo://temp".to_string()));
+        let admin = Ctx { role: Role::Admin, ..bob };
+        assert!(!admin.search_roots().iter().any(|r| r.contains("session") || r.contains("temp")));
+    }
+
+    #[test]
+    fn regenerated_and_removed_keys_stop_working() {
+        let t = Tenants::open(None).unwrap();
+        let old = t.create_account("acme", "alice").unwrap()["user_key"].as_str().unwrap().to_string();
+        let new = t.regenerate_key("acme", "alice").unwrap()["user_key"].as_str().unwrap().to_string();
+        assert_ne!(old, new);
+        assert!(t.authenticate(&old).is_none(), "重置后旧 key 立刻失效");
+        assert_eq!(t.authenticate(&new).unwrap().user, "alice");
+        t.delete_account("acme").unwrap();
+        assert!(t.authenticate(&new).is_none(), "删除 account 后其 key 全部失效");
+        assert!(t.delete_account("acme").is_err());
+        assert!(t.regenerate_key("acme", "alice").is_err());
+    }
+
+    #[test]
+    fn set_role_changes_scope_and_rejects_bad_input() {
+        let t = Tenants::open(None).unwrap();
+        t.create_account("acme", "alice").unwrap();
+        let bob = t.register_user("acme", "bob", "user").unwrap()["user_key"].as_str().unwrap().to_string();
+        t.set_role("acme", "bob", "admin").unwrap();
+        assert_eq!(t.authenticate(&bob).unwrap().role, Role::Admin);
+        assert!(t.set_role("acme", "bob", "root").is_err(), "不能通过接口提升到 root");
+        assert!(t.set_role("acme", "nobody", "user").is_err());
+        assert!(t.register_user("acme", "carol", "superuser").is_err());
+        assert!(t.register_user("nope", "carol", "user").is_err(), "account 不存在");
+        assert!(t.register_user("acme", "bob", "user").is_err(), "重名用户");
+        assert!(t.create_account("acme", "zed").is_err(), "重名 account");
+    }
+
+    #[test]
+    fn names_must_be_safe_uri_segments() {
+        let t = Tenants::open(None).unwrap();
+        for bad in ["", "a b", "../x", "a/b", ".", "x:y", "a\nb"] {
+            assert!(t.create_account(bad, "admin").is_err(), "account 名 {bad:?} 应被拒绝");
+            assert!(t.create_account("ok", bad).is_err(), "用户名 {bad:?} 应被拒绝：用户名会拼进 hippo://user/<名>");
+        }
+        assert!(t.create_account("团队-1_a", "管理员").is_ok(), "中文、- 和 _ 允许");
+    }
+
+    #[test]
+    fn listing_reports_accounts_and_users() {
+        let t = Tenants::open(None).unwrap();
+        t.create_account("acme", "alice").unwrap();
+        t.register_user("acme", "bob", "user").unwrap();
+        t.create_account("zeta", "zed").unwrap();
+        let accs = t.list_accounts();
+        assert_eq!(accs.len(), 2);
+        assert_eq!(accs[0]["account"], "acme");
+        assert_eq!(accs[0]["users"], 2);
+        let users = t.list_users("acme").unwrap();
+        assert_eq!(users.iter().map(|u| u["user"].as_str().unwrap()).collect::<Vec<_>>(), ["alice", "bob"]);
+        assert_eq!(users[0]["role"], "admin");
+        assert!(t.list_users("nope").is_err());
+    }
+
+    #[test]
+    fn persistence_round_trips_and_never_stores_plaintext_keys() {
+        let dir = tmp_dir("persist");
+        let path = dir.join("tenants.json");
+        let key = {
+            let t = Tenants::open(Some(path.clone())).unwrap();
+            t.create_account("acme", "alice").unwrap()["user_key"].as_str().unwrap().to_string()
+        };
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains(&key), "文件里只能有 key 的哈希，不能有明文");
+        let t = Tenants::open(Some(path.clone())).unwrap();
+        assert_eq!(t.authenticate(&key).unwrap().user, "alice", "重新打开后 key 仍有效");
+        let leftovers: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(leftovers, ["tenants.json"], "保存不留临时文件：{leftovers:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn corrupt_tenant_file_is_refused_not_silently_reset() {
+        let dir = tmp_dir("corrupt");
+        let path = dir.join("tenants.json");
+        let good = {
+            let t = Tenants::open(Some(path.clone())).unwrap();
+            t.create_account("acme", "alice").unwrap();
+            std::fs::read_to_string(&path).unwrap()
+        };
+        // 模拟写到一半崩溃留下的半截文件
+        let torn = &good[..good.len() / 2];
+        std::fs::write(&path, torn).unwrap();
+        let err = Tenants::open(Some(path.clone())).err().expect("损坏的账号文件必须拒绝打开，否则下次保存会把所有账号覆盖掉");
+        assert!(err.to_string().contains("tenants.json"), "错误里要指出是哪个文件：{err}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), torn, "拒绝时不能动原文件，留给人修复");
+        // 不存在、或是空文件：正常当作还没有账号
+        assert!(Tenants::open(Some(dir.join("none.json"))).is_ok());
+        std::fs::write(&path, "  \n").unwrap();
+        assert!(Tenants::open(Some(path)).is_ok());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_hand_edited_root_role_never_authenticates_as_root() {
+        let dir = tmp_dir("rootrole");
+        let path = dir.join("tenants.json");
+        let key = "hpk_manual";
+        let data = json!({"accounts": {"acme": {"users": {"eve": {"role": "root", "key_hash": hash_key(key)}}}}});
+        std::fs::write(&path, data.to_string()).unwrap();
+        let t = Tenants::open(Some(path)).unwrap();
+        assert_eq!(t.authenticate(key).unwrap().role, Role::User, "文件里写 root 也只当普通用户，root 只来自配置里的 root key");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
