@@ -78,7 +78,7 @@ fn exec(sp: &Space, ctx: &Ctx, act: &Action, sources: &mut Vec<String>) -> Resul
         }
         Action::Read { uri } => {
             let u = crate::uri::normalize(uri)?;
-            ctx.check(&u)?;
+            sp.check_for(ctx, &u)?;
             let n = sp.require(&u)?;
             if n.is_dir {
                 return Ok(format!("{u} 是目录，请用 ls 查看"));
@@ -88,17 +88,17 @@ fn exec(sp: &Space, ctx: &Ctx, act: &Action, sources: &mut Vec<String>) -> Resul
         }
         Action::Ls { uri } => {
             let u = crate::uri::normalize(uri)?;
-            ctx.check(&u)?;
-            let kids: Vec<String> = sp.children(&u)?.into_iter().filter(|k| ctx.can_see(&k.uri)).map(|k| format!("- {}{} — {}", k.name, if k.is_dir { "/" } else { "" }, k.abstract_)).collect();
+            sp.check_for(ctx, &u)?;
+            let kids: Vec<String> = sp.children(&u)?.into_iter().filter(|k| sp.can_see_for(ctx, &k.uri)).map(|k| format!("- {}{} — {}", k.name, if k.is_dir { "/" } else { "" }, k.abstract_)).collect();
             Ok(if kids.is_empty() { "目录为空".into() } else { kids.join("\n") })
         }
         Action::Grep { pattern, uri } => {
             let u = crate::uri::normalize(uri)?;
-            ctx.check(&u)?;
+            sp.check_for(ctx, &u)?;
             let rows: Vec<String> = sp
                 .grep(&u, pattern, true, 10)?
                 .into_iter()
-                .filter(|r| r["uri"].as_str().is_some_and(|x| ctx.can_see(x)))
+                .filter(|r| r["uri"].as_str().is_some_and(|x| sp.can_see_for(ctx, x)))
                 .map(|r| {
                     let x = r["uri"].as_str().unwrap_or_default().to_string();
                     note(&x, sources);

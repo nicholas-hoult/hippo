@@ -4,6 +4,7 @@
 use crate::error::{Error, Result};
 use crate::memory::Msg;
 use crate::space::{Space, WriteOpts};
+use crate::tenancy::{Ctx, Role};
 use crate::text::truncate_chars;
 use crate::uri;
 use crate::util::{gen_id, iso, now};
@@ -40,6 +41,30 @@ pub fn msg_text(m: &Value) -> String {
 }
 
 impl Space {
+    /// 在 `Ctx` 的路径权限之外再按会话归属收紧：普通用户只能碰自己的 `hippo://session/<id>/…`。
+    /// `Ctx` 的可写根里有整个 `hippo://session`，归属在会话元数据里，所以这一步必须带着空间来查。
+    /// 会话不存在（没有元数据）也不放行，避免用户往不存在的会话目录里抢占写入。
+    pub fn session_allows(&self, ctx: &Ctx, u: &str) -> bool {
+        if ctx.role != Role::User {
+            return true;
+        }
+        match uri::segments(u).as_slice() {
+            ["session", id, ..] => self.session_owner(id).is_ok_and(|o| o == ctx.user),
+            _ => true,
+        }
+    }
+
+    /// 路径权限 + 会话归属，所有按 URI 访问的入口都应走这个而不是 `ctx.check`
+    pub fn check_for(&self, ctx: &Ctx, u: &str) -> Result<()> {
+        ctx.check(u)?;
+        if self.session_allows(ctx, u) { Ok(()) } else { Err(Error::denied("不是你的会话")) }
+    }
+
+    /// 目录列表 / 搜索结果里能不能看到它
+    pub fn can_see_for(&self, ctx: &Ctx, u: &str) -> bool {
+        ctx.can_see(u) && self.session_allows(ctx, u)
+    }
+
     pub fn session_create(&self, id: Option<&str>, user: &str, agent: &str) -> Result<Value> {
         let id = id.map(uri::slug).unwrap_or_else(|| gen_id("s_"));
         let d = sdir(&id);

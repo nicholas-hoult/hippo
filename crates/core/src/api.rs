@@ -25,9 +25,9 @@ fn flag(a: &Value, k: &str, d: bool) -> bool {
 fn num(a: &Value, k: &str, d: usize) -> usize {
     a.get(k).and_then(|v| v.as_u64()).map(|v| v as usize).unwrap_or(d)
 }
-fn uri_arg(ctx: &Ctx, a: &Value, k: &str) -> Result<String> {
+fn uri_arg(sp: &Space, ctx: &Ctx, a: &Value, k: &str) -> Result<String> {
     let u = uri::normalize(req(a, k)?)?;
-    ctx.check(&u)?;
+    sp.check_for(ctx, &u)?;
     Ok(u)
 }
 
@@ -100,7 +100,7 @@ pub fn call(engine: &Arc<Engine>, ctx: &Ctx, op: &str, a: &Value) -> Result<Valu
         "compile" => {
             ctx.require_admin()?;
             let u = uri::normalize(s(a, "uri").unwrap_or("hippo://resources"))?;
-            ctx.check(&u)?;
+            sp.check_for(ctx, &u)?;
             if flag(a, "wait", true) {
                 sp.compile(&u)
             } else {
@@ -113,12 +113,12 @@ pub fn call(engine: &Arc<Engine>, ctx: &Ctx, op: &str, a: &Value) -> Result<Valu
         // ── 文件系统 ──
         "fs.ls" => {
             let u = uri::normalize(s(a, "uri").unwrap_or("hippo://"))?;
-            if !ctx.can_see(&u) {
+            if !sp.can_see_for(ctx, &u) {
                 return Err(Error::denied(format!("无权访问 {u}")));
             }
             let limit = num(a, "node_limit", 1000);
             let list: Vec<NodeInfo> = if flag(a, "recursive", false) { sp.walk(&u, None)?.into_iter().map(|x| x.0).collect() } else { sp.children(&u)? };
-            let list: Vec<NodeInfo> = list.into_iter().filter(|n| ctx.can_see(&n.uri)).take(limit).collect();
+            let list: Vec<NodeInfo> = list.into_iter().filter(|n| sp.can_see_for(ctx, &n.uri)).take(limit).collect();
             if flag(a, "simple", false) {
                 return Ok(json!(list.iter().map(|n| n.uri.clone()).collect::<Vec<_>>()));
             }
@@ -126,7 +126,7 @@ pub fn call(engine: &Arc<Engine>, ctx: &Ctx, op: &str, a: &Value) -> Result<Valu
         }
         "fs.tree" => {
             let u = uri::normalize(s(a, "uri").unwrap_or("hippo://"))?;
-            if !ctx.can_see(&u) {
+            if !sp.can_see_for(ctx, &u) {
                 return Err(Error::denied(format!("无权访问 {u}")));
             }
             let lvl = num(a, "level_limit", 3);
@@ -135,7 +135,7 @@ pub fn call(engine: &Arc<Engine>, ctx: &Ctx, op: &str, a: &Value) -> Result<Valu
             let out: Vec<Value> = sp
                 .walk(&u, Some(lvl))?
                 .into_iter()
-                .filter(|(n, _)| ctx.can_see(&n.uri))
+                .filter(|(n, _)| sp.can_see_for(ctx, &n.uri))
                 .take(limit)
                 .map(|(n, d)| {
                     let mut v = info_json(&n);
@@ -147,29 +147,29 @@ pub fn call(engine: &Arc<Engine>, ctx: &Ctx, op: &str, a: &Value) -> Result<Valu
             Ok(json!(out))
         }
         "fs.stat" => {
-            let u = uri_arg(ctx, a, "uri").or_else(|e| if ctx.can_see(req(a, "uri").unwrap_or("")) { uri::normalize(req(a, "uri")?) } else { Err(e) })?;
+            let u = uri_arg(&sp, ctx, a, "uri").or_else(|e| if sp.can_see_for(ctx, req(a, "uri").unwrap_or("")) { uri::normalize(req(a, "uri")?) } else { Err(e) })?;
             Ok(info_json(&sp.info(&u)?))
         }
         "fs.mkdir" => {
-            let u = uri_arg(ctx, a, "uri")?;
+            let u = uri_arg(&sp, ctx, a, "uri")?;
             sp.mkdir(&u)?;
             Ok(json!({"uri": u}))
         }
         "fs.rm" => {
-            let u = uri_arg(ctx, a, "uri")?;
+            let u = uri_arg(&sp, ctx, a, "uri")?;
             let n = sp.remove(&u, flag(a, "recursive", false))?;
             Ok(json!({"uri": u, "removed": n}))
         }
         "fs.mv" => {
-            let f = uri_arg(ctx, a, "from_uri")?;
-            let t = uri_arg(ctx, a, "to_uri")?;
+            let f = uri_arg(&sp, ctx, a, "from_uri")?;
+            let t = uri_arg(&sp, ctx, a, "to_uri")?;
             sp.rename(&f, &t)?;
             Ok(json!({"from": f, "to": t}))
         }
 
         // ── 内容 ──
         "content.read" => {
-            let u = uri_arg(ctx, a, "uri")?;
+            let u = uri_arg(&sp, ctx, a, "uri")?;
             let node = match sp.get(&u)? {
                 Some(n) => n,
                 None => {
@@ -194,13 +194,13 @@ pub fn call(engine: &Arc<Engine>, ctx: &Ctx, op: &str, a: &Value) -> Result<Valu
             };
             Ok(json!(t))
         }
-        "content.abstract" => Ok(json!(sp.require(&uri_arg(ctx, a, "uri")?)?.abstract_)),
+        "content.abstract" => Ok(json!(sp.require(&uri_arg(&sp, ctx, a, "uri")?)?.abstract_)),
         "content.overview" => {
-            let n = sp.require(&uri_arg(ctx, a, "uri")?)?;
+            let n = sp.require(&uri_arg(&sp, ctx, a, "uri")?)?;
             Ok(json!(if n.overview.is_empty() { n.abstract_ } else { n.overview }))
         }
         "content.write" => {
-            let u = uri_arg(ctx, a, "uri")?;
+            let u = uri_arg(&sp, ctx, a, "uri")?;
             let content = a.get("content").and_then(|v| v.as_str()).ok_or_else(|| Error::invalid("缺少参数 content"))?;
             if s(a, "mode") == Some("append") {
                 sp.append_file(&u, content, &WriteOpts::default())?;
@@ -216,7 +216,7 @@ pub fn call(engine: &Arc<Engine>, ctx: &Ctx, op: &str, a: &Value) -> Result<Valu
             let target = match s(a, "target_uri") {
                 Some(t) => {
                     let t = uri::normalize(t)?;
-                    ctx.check(&t)?;
+                    sp.check_for(ctx, &t)?;
                     Some(t)
                 }
                 None => None,
@@ -246,24 +246,25 @@ pub fn call(engine: &Arc<Engine>, ctx: &Ctx, op: &str, a: &Value) -> Result<Valu
         }
         "search.grep" => {
             let u = uri::normalize(s(a, "uri").unwrap_or("hippo://resources"))?;
-            ctx.check(&u)?;
-            Ok(json!(sp.grep(&u, req(a, "pattern")?, flag(a, "case_insensitive", false), num(a, "node_limit", 200))?))
+            sp.check_for(ctx, &u)?;
+            let hits = sp.grep(&u, req(a, "pattern")?, flag(a, "case_insensitive", false), num(a, "node_limit", 200))?;
+            Ok(json!(hits.into_iter().filter(|h| h["uri"].as_str().is_none_or(|x| sp.can_see_for(ctx, x))).collect::<Vec<_>>()))
         }
         "search.glob" => {
             let u = uri::normalize(s(a, "uri").unwrap_or("hippo://"))?;
-            if !ctx.can_see(&u) {
+            if !sp.can_see_for(ctx, &u) {
                 return Err(Error::denied(format!("无权访问 {u}")));
             }
             let v = sp.glob(&u, req(a, "pattern")?, num(a, "node_limit", 1000))?;
-            Ok(json!(v.iter().filter(|n| ctx.can_see(&n.uri)).map(|n| n.uri.clone()).collect::<Vec<_>>()))
+            Ok(json!(v.iter().filter(|n| sp.can_see_for(ctx, &n.uri)).map(|n| n.uri.clone()).collect::<Vec<_>>()))
         }
 
         // ── 资源 / 技能 ──
         "resources.add" => {
             let parent = s(a, "parent").unwrap_or("hippo://resources").to_string();
-            ctx.check(&uri::normalize(&parent)?)?;
+            sp.check_for(ctx, &uri::normalize(&parent)?)?;
             if let Some(t) = s(a, "to") {
-                ctx.check(&uri::normalize(t)?)?;
+                sp.check_for(ctx, &uri::normalize(t)?)?;
             }
             let reason = s(a, "reason").unwrap_or("").to_string();
             let files: Option<Vec<(String, String)>> = a.get("files").and_then(|f| f.as_array()).map(|arr| {
@@ -293,24 +294,24 @@ pub fn call(engine: &Arc<Engine>, ctx: &Ctx, op: &str, a: &Value) -> Result<Valu
 
         // ── 关联 ──
         "relations.link" => {
-            let f = uri_arg(ctx, a, "from_uri")?;
+            let f = uri_arg(&sp, ctx, a, "from_uri")?;
             let tos: Vec<String> = match a.get("to_uris") {
                 Some(Value::Array(v)) => v.iter().filter_map(|x| x.as_str()).map(uri::normalize).collect::<Result<_>>()?,
                 Some(Value::String(x)) => vec![uri::normalize(x)?],
                 _ => return Err(Error::invalid("缺少参数 to_uris")),
             };
             for t in &tos {
-                ctx.check(t)?;
+                sp.check_for(ctx, t)?;
             }
             sp.link(&f, &tos, s(a, "reason").unwrap_or(""))?;
             Ok(json!({"from": f, "to": tos}))
         }
         "relations.unlink" => {
-            let f = uri_arg(ctx, a, "from_uri")?;
-            let t = uri_arg(ctx, a, "to_uri")?;
+            let f = uri_arg(&sp, ctx, a, "from_uri")?;
+            let t = uri_arg(&sp, ctx, a, "to_uri")?;
             Ok(json!({"removed": sp.unlink(&f, &t)?}))
         }
-        "relations.list" => Ok(json!(sp.relations(&uri_arg(ctx, a, "uri")?)?)),
+        "relations.list" => Ok(json!(sp.relations(&uri_arg(&sp, ctx, a, "uri")?)?)),
 
         // ── 会话 ──
         "sessions.create" => sp.session_create(s(a, "session_id"), &ctx.user, &ctx.agent),
@@ -422,12 +423,12 @@ pub fn call(engine: &Arc<Engine>, ctx: &Ctx, op: &str, a: &Value) -> Result<Valu
 
         // ── 打包 ──
         "pack.export" => {
-            let u = uri_arg(ctx, a, "uri")?;
+            let u = uri_arg(&sp, ctx, a, "uri")?;
             sp.export_pack(&u, req(a, "to")?)
         }
         "pack.import" => {
             let parent = uri::normalize(s(a, "parent").unwrap_or("hippo://resources"))?;
-            ctx.check(&parent)?;
+            sp.check_for(ctx, &parent)?;
             sp.import_pack(req(a, "file_path")?, &parent, flag(a, "force", false))
         }
         _ => Err(Error::invalid(format!("未知操作: {op}"))),

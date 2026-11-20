@@ -317,3 +317,55 @@ fn unsafe_agent_or_user_names_are_rejected_at_the_door() {
     let names: Vec<String> = call(&e, &c, "fs.ls", json!({"uri": "hippo://agent"})).as_array().unwrap().iter().map(|x| x["name"].as_str().unwrap().to_string()).collect();
     assert!(!names.iter().any(|n| n == "skills" || n == "a" || n == "x"), "{names:?}");
 }
+
+/// 普通用户的可写根里有整个 hippo://session，而会话归属只在 sessions.* 里检查。
+/// 错了的后果：同账号的另一个用户用 content.read / fs.ls / search.grep 就能直接读到别人的聊天记录，
+/// 用 fs.rm / content.write 还能删掉或篡改别人的会话。
+#[test]
+fn users_cannot_touch_each_others_sessions_through_the_filesystem_ops() {
+    let e = engine();
+    let root = Ctx::local();
+    let created = call(&e, &root, "admin.create_account", json!({"account": "acme", "admin_user": "alice"}));
+    let admin = Ctx { account: "acme".into(), user: "alice".into(), agent: "default".into(), role: Role::Admin };
+    let bob_key = call(&e, &admin, "admin.register_user", json!({"user": "bob"}))["user_key"].as_str().unwrap().to_string();
+    let carol_key = call(&e, &admin, "admin.register_user", json!({"user": "carol"}))["user_key"].as_str().unwrap().to_string();
+    let _ = created;
+    let bob = e.tenants.authenticate(&bob_key).unwrap();
+    let carol = e.tenants.authenticate(&carol_key).unwrap();
+
+    let sid = call(&e, &bob, "sessions.create", json!({"session_id": "bobs-chat"}))["session_id"].as_str().unwrap().to_string();
+    call(&e, &bob, "sessions.add_message", json!({"session_id": sid, "role": "user", "content": "这是 bob 的私密对话：银行卡尾号 8888"}));
+    let msg_uri = format!("hippo://session/{sid}/messages.jsonl");
+
+    // 本人完全正常
+    assert!(call(&e, &bob, "content.read", json!({"uri": msg_uri})).as_str().unwrap().contains("8888"));
+    assert!(call(&e, &bob, "fs.ls", json!({"uri": "hippo://session"})).as_array().unwrap().iter().any(|x| x["name"] == "bobs-chat"));
+    assert!(!call(&e, &bob, "search.grep", json!({"uri": "hippo://session", "pattern": "8888"})).as_array().unwrap().is_empty());
+
+    // 同账号的另一个用户：读、列、搜、改、删、移动都不行
+    let denied = |op: &str, a: Value| {
+        let r = api::call(&e, &carol, op, &a);
+        assert!(r.is_err(), "{op} 不应允许 carol 碰 bob 的会话，实际返回 {r:?}");
+    };
+    denied("content.read", json!({"uri": msg_uri}));
+    denied("content.abstract", json!({"uri": format!("hippo://session/{sid}")}));
+    denied("content.write", json!({"uri": msg_uri, "content": "篡改"}));
+    denied("fs.rm", json!({"uri": format!("hippo://session/{sid}"), "recursive": true}));
+    denied("fs.mv", json!({"from_uri": format!("hippo://session/{sid}"), "to_uri": "hippo://temp/stolen"}));
+    denied("fs.ls", json!({"uri": format!("hippo://session/{sid}")}));
+    denied("fs.stat", json!({"uri": msg_uri}));
+    let ls = call(&e, &carol, "fs.ls", json!({"uri": "hippo://session"}));
+    assert!(ls.as_array().unwrap().is_empty(), "carol 列会话目录不应看到别人的会话：{ls}");
+    let tree = call(&e, &carol, "fs.tree", json!({"uri": "hippo://", "level_limit": 5}));
+    assert!(!tree.to_string().contains("bobs-chat"), "目录树里不能出现别人的会话：{tree}");
+    let g = call(&e, &carol, "search.grep", json!({"uri": "hippo://session", "pattern": "8888"}));
+    assert!(g.as_array().unwrap().is_empty(), "grep 不能搜到别人的会话内容：{g}");
+    let glob = call(&e, &carol, "search.glob", json!({"uri": "hippo://", "pattern": "**/messages.jsonl"}));
+    assert!(glob.as_array().unwrap().is_empty(), "glob 不能列出别人的会话文件：{glob}");
+    // 不存在的会话目录也不能让用户抢占写入（之后真正创建时会被"已存在"挡住）
+    assert!(api::call(&e, &carol, "content.write", &json!({"uri": "hippo://session/squat/x.md", "content": "占位"})).is_err());
+    // admin 仍能看到（管理需要）
+    assert!(call(&e, &admin, "content.read", json!({"uri": msg_uri})).as_str().unwrap().contains("8888"));
+    // 被攻击的会话完好无损
+    assert!(call(&e, &bob, "content.read", json!({"uri": msg_uri})).as_str().unwrap().contains("8888"));
+}
