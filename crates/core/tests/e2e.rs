@@ -291,3 +291,29 @@ fn bot_chat_op_continues_session_and_guards_owner() {
     // 缺参数
     assert!(api::call(&e, &c, "bot.chat", &json!({})).is_err());
 }
+
+/// agent / user 名会被拼进 URI（hippo://agent/<名>/skills/…）。请求头由客户端自己声明，
+/// 名字里带 `/` 或是 `.` 会让技能写到非预期的目录（比如 hippo://agent/skills/ 本身），
+/// 所以入口处就要拒绝，而不是指望后面的路径规范化兜底。
+#[test]
+fn unsafe_agent_or_user_names_are_rejected_at_the_door() {
+    let e = engine();
+    let skill = "---\nname: demo\ndescription: 演示技能\n---\n正文";
+    for bad in ["a/b", ".", "..", "x/../y", "a\\b", "tab\there", "line\nbreak", "/"] {
+        let c = Ctx { agent: bad.into(), ..Ctx::local() };
+        let r = api::call(&e, &c, "skills.add", &json!({"data": skill}));
+        assert!(r.is_err(), "agent 名 {bad:?} 应被拒绝");
+        let c = Ctx { user: bad.into(), ..Ctx::local() };
+        assert!(api::call(&e, &c, "fs.ls", &json!({"uri": "hippo://"})).is_err(), "user 名 {bad:?} 应被拒绝");
+    }
+    // 正常名字不受影响（含中文、点、横线）
+    for ok in ["default", "claude-code", "bot.v2", "助手_1"] {
+        let c = Ctx { agent: ok.into(), ..Ctx::local() };
+        call(&e, &c, "skills.add", json!({"data": skill}));
+        assert!(call(&e, &c, "fs.ls", json!({"uri": format!("hippo://agent/{ok}/skills")})).as_array().is_some(), "agent {ok:?} 应能正常使用");
+    }
+    // 被拒绝的请求没有在 hippo://agent 下留下垃圾目录
+    let c = Ctx::local();
+    let names: Vec<String> = call(&e, &c, "fs.ls", json!({"uri": "hippo://agent"})).as_array().unwrap().iter().map(|x| x["name"].as_str().unwrap().to_string()).collect();
+    assert!(!names.iter().any(|n| n == "skills" || n == "a" || n == "x"), "{names:?}");
+}

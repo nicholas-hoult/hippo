@@ -55,6 +55,7 @@ fn mask(v: &mut Value) {
 }
 
 pub fn call(engine: &Arc<Engine>, ctx: &Ctx, op: &str, a: &Value) -> Result<Value> {
+    ctx.validate()?;
     // 不需要 space 的操作
     match op {
         "system.health" => return Ok(json!({"status": "ok", "version": env!("CARGO_PKG_VERSION")})),

@@ -42,6 +42,17 @@ impl Ctx {
         Ctx { account: "default".into(), user: "default".into(), agent: "default".into(), role: Role::Root }
     }
 
+    /// agent / user 名会被拼进 URI（`hippo://agent/<名>`），请求头又是客户端自己声明的，
+    /// 所以必须是单个安全路径段：不能为空、不能是 `.` `..`，不能含 `/` `\\` 和控制字符。
+    pub fn validate(&self) -> Result<()> {
+        for (what, v) in [("agent", &self.agent), ("user", &self.user)] {
+            if v.is_empty() || v == "." || v == ".." || v.chars().any(|c| c == '/' || c == '\\' || c.is_control()) {
+                return Err(Error::invalid(format!("非法 {what} 名: {v:?}")));
+            }
+        }
+        Ok(())
+    }
+
     pub fn user_space(&self) -> String {
         format!("hippo://user/{}", self.user)
     }
