@@ -175,3 +175,146 @@ impl Space {
         Ok(Committed { archive_uri: arch, archived: msgs.len(), messages: msgs })
     }
 }
+
+// 为什么单独测：会话是 Bot / 检索上下文 / 记忆提取共用的数据源。错了在界面上表现为：
+// 消息丢失或串号、提交后消息没清空导致重复归档、归档编号冲突覆盖历史、他人会话被越权读到。
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use crate::embed::HashEmbedder;
+    use std::sync::Arc;
+
+    fn space() -> Space {
+        let cfg = Config::offline_default();
+        let dim = cfg.embedding.dimension;
+        Space::open_memory(Arc::new(HashEmbedder::new(dim)), None, Arc::new(cfg)).unwrap()
+    }
+
+    fn text(t: &str) -> Vec<Value> {
+        vec![json!({"type": "text", "text": t})]
+    }
+
+    #[test]
+    fn create_rejects_duplicates_and_records_owner() {
+        let s = space();
+        let r = s.session_create(Some("demo"), "alice", "bot").unwrap();
+        assert_eq!(r["session_id"], "demo");
+        assert_eq!(s.session_owner("demo").unwrap(), "alice");
+        assert!(s.session_create(Some("demo"), "bob", "bot").is_err(), "同名会话不能覆盖");
+        assert_eq!(s.session_owner("demo").unwrap(), "alice", "失败的创建不能改动原会话的归属");
+        // 不给 id 时自动生成，且两次不同
+        let a = s.session_create(None, "alice", "bot").unwrap()["session_id"].as_str().unwrap().to_string();
+        let b = s.session_create(None, "alice", "bot").unwrap()["session_id"].as_str().unwrap().to_string();
+        assert!(a.starts_with("s_") && a != b);
+        assert!(s.session_owner("不存在").is_err());
+    }
+
+    #[test]
+    fn add_validates_role_and_parts_and_numbers_messages() {
+        let s = space();
+        s.session_create(Some("s1"), "u", "a").unwrap();
+        assert!(s.session_add("s1", "hacker", text("x")).is_err(), "role 必须在白名单内");
+        assert!(s.session_add("s1", "user", vec![]).is_err(), "空消息拒绝");
+        assert!(s.session_add("没有这个会话", "user", text("x")).is_err());
+        assert_eq!(s.session_add("s1", "user", text("你好")).unwrap()["message_id"], "msg_1");
+        let r = s.session_add("s1", "assistant", text("你好，有什么可以帮你")).unwrap();
+        assert_eq!(r["message_id"], "msg_2");
+        assert_eq!(r["message_count"], 2);
+        let msgs = s.session_messages("s1").unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[1]["role"], "assistant");
+    }
+
+    #[test]
+    fn commit_archives_clears_messages_and_numbers_archives() {
+        let s = space();
+        s.session_create(Some("s1"), "u", "a").unwrap();
+        assert!(s.session_commit("s1").is_err(), "没有消息时不能提交");
+        s.session_add("s1", "user", text("红烧肉怎么做")).unwrap();
+        s.session_add("s1", "assistant", text("先焯水再炒糖色")).unwrap();
+        let c = s.session_commit("s1").unwrap();
+        assert_eq!(c.archive_uri, "hippo://session/s1/history/archive_001");
+        assert_eq!(c.archived, 2);
+        assert!(s.session_messages("s1").unwrap().is_empty(), "提交后当前消息清空，避免下次重复归档");
+        let summary = s.require("hippo://session/s1/history/archive_001/summary.md").unwrap().content;
+        assert!(summary.contains("红烧肉怎么做") && summary.contains("先焯水再炒糖色"), "{summary}");
+        assert!(s.exists("hippo://session/s1/history/archive_001/messages.jsonl"));
+        // 第二次提交：编号递增，不覆盖第一次
+        s.session_add("s1", "user", text("再问一个")).unwrap();
+        assert_eq!(s.session_commit("s1").unwrap().archive_uri, "hippo://session/s1/history/archive_002");
+        assert!(s.exists("hippo://session/s1/history/archive_001/summary.md"));
+        assert_eq!(s.session_get("s1").unwrap()["commit_count"], 2);
+        // 消息文件本身不进向量库
+        let c = s.conn.lock().unwrap();
+        let n: i64 = c.query_row("SELECT count(*) FROM vectors WHERE uri LIKE '%messages.jsonl'", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 0, "原始消息不建索引");
+    }
+
+    #[test]
+    fn used_contexts_and_skills_are_deduplicated() {
+        let s = space();
+        s.session_create(Some("s1"), "u", "a").unwrap();
+        let ctx = vec!["hippo://resources/a.md".to_string(), "hippo://resources/a.md".to_string()];
+        s.session_used("s1", &ctx, Some("hippo://agent/skills/x")).unwrap();
+        s.session_used("s1", &ctx[..1], Some("hippo://agent/skills/x")).unwrap();
+        let g = s.session_get("s1").unwrap();
+        assert_eq!(g["used_contexts"].as_array().unwrap().len(), 1);
+        assert_eq!(g["used_skills"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn context_returns_last_n_messages_in_chronological_order() {
+        let s = space();
+        s.session_create(Some("s1"), "u", "a").unwrap();
+        for t in ["一", "二", "三", "四"] {
+            s.session_add("s1", "user", text(t)).unwrap();
+        }
+        assert_eq!(s.session_context("s1", 2), ["三", "四"]);
+        assert_eq!(s.session_context("s1", 10), ["一", "二", "三", "四"]);
+        assert!(s.session_context("不存在", 3).is_empty(), "会话不存在时返回空而不是报错");
+    }
+
+    #[test]
+    fn list_and_delete() {
+        let s = space();
+        s.session_create(Some("a"), "alice", "bot").unwrap();
+        s.session_create(Some("b"), "bob", "bot").unwrap();
+        s.session_add("a", "user", text("hi")).unwrap();
+        let l = s.session_list().unwrap();
+        assert_eq!(l.len(), 2);
+        let a = l.iter().find(|x| x["session_id"] == "a").unwrap();
+        assert_eq!(a["message_count"], 1);
+        assert_eq!(a["user"], "alice");
+        s.session_delete("a").unwrap();
+        assert!(!s.exists("hippo://session/a"));
+        assert_eq!(s.session_list().unwrap().len(), 1);
+        assert!(s.session_delete("a").is_err(), "重复删除报不存在");
+    }
+
+    #[test]
+    fn corrupt_message_lines_are_skipped_not_fatal() {
+        let s = space();
+        s.session_create(Some("s1"), "u", "a").unwrap();
+        s.session_add("s1", "user", text("正常消息")).unwrap();
+        let good = s.require("hippo://session/s1/messages.jsonl").unwrap().content;
+        let broken = format!("{good}这一行不是 JSON\n\n{{\"id\":\"msg_9\",\"role\":\"user\",\"parts\":[]}}\n");
+        s.write_file("hippo://session/s1/messages.jsonl", &broken, &WriteOpts { no_index: true, meta: Some(json!({})) }).unwrap();
+        assert_eq!(s.session_messages("s1").unwrap().len(), 2, "坏行跳过，空行忽略，其余照常读");
+    }
+
+    #[test]
+    fn msg_text_flattens_every_part_type() {
+        let m = json!({"parts": [
+            {"type": "text", "text": "问题"},
+            {"type": "context", "uri": "hippo://resources/a.md"},
+            {"type": "tool", "tool_name": "grep", "tool_output": "命中 3 处"},
+            {"type": "image", "url": "x"}
+        ]});
+        assert_eq!(msg_text(&m), "问题\n[引用 hippo://resources/a.md]\n[工具 grep → 命中 3 处]", "未知类型忽略");
+        assert_eq!(msg_text(&json!({})), "", "没有 parts 不报错");
+        let long = "字".repeat(500);
+        let m = json!({"parts": [{"type": "tool", "tool_name": "t", "tool_output": long}]});
+        assert!(msg_text(&m).chars().count() < 260, "工具输出会被截断，避免撑爆上下文");
+    }
+}
