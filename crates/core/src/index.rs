@@ -38,6 +38,8 @@ const EF_CONSTRUCTION: usize = 100;
 pub struct VecIndex {
     dim: usize,
     pub brute_threshold: usize,
+    /// 图搜索的候选宽度下限：越大 recall 越高、越慢。实际取 `max(4k, ef_search)`
+    pub ef_search: usize,
     vecs: Vec<Vec<f32>>,
     entries: Vec<Entry>,
     links: Vec<Vec<Vec<u32>>>,
@@ -60,6 +62,7 @@ impl VecIndex {
         Self {
             dim,
             brute_threshold: 3000,
+            ef_search: 200,
             vecs: vec![],
             entries: vec![],
             links: vec![],
@@ -244,7 +247,7 @@ impl VecIndex {
         for l in (1..=self.max_level).rev() {
             ep = self.greedy(q, ep, l);
         }
-        let ef = (k * 4).max(100);
+        let ef = (k * 4).max(self.ef_search);
         let found = self.search_layer(q, &[ep], ef, 0);
         let mut out: Vec<(u32, f32)> = found.into_iter().filter(|s| ok(s.1)).map(|s| (s.1, s.0)).collect();
         if out.len() < k.min(self.live) {
@@ -561,6 +564,88 @@ mod tests {
                 hit += bf.iter().take(10).filter(|(i, _)| got.contains(i)).count();
             }
             eprintln!("PERF n={n} dim={dim}: 累计建索引 {build:?}；ann 单次 {ann:?}；混合检索单次 {hybrid:?}；recall@10 = {:.3}", hit as f32 / (queries.len() * 10) as f32);
+            // 对比：暴力扫描耗时，以及不同 ef 下的 recall / 耗时
+            let truth: Vec<HashSet<u32>> = queries
+                .iter()
+                .map(|q| {
+                    let mut bf: Vec<(u32, f32)> = (0..n as u32).map(|i| (i, dot(q, idx.vector(i)))).collect();
+                    bf.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+                    bf.iter().take(10).map(|x| x.0).collect()
+                })
+                .collect();
+            let saved = (idx.brute_threshold, idx.ef_search);
+            idx.brute_threshold = usize::MAX;
+            let t = Instant::now();
+            for q in &queries {
+                std::hint::black_box(idx.ann(q, 10, &all));
+            }
+            eprintln!("PERF n={n}: 暴力扫描单次 {:?}", t.elapsed() / queries.len() as u32);
+            idx.brute_threshold = saved.0;
+            for ef in [100usize, 200, 400, 800] {
+                idx.ef_search = ef;
+                let t = Instant::now();
+                let mut hit = 0;
+                for (q, tr) in queries.iter().zip(&truth) {
+                    hit += idx.ann(q, 10, &all).iter().filter(|(i, _)| tr.contains(i)).count();
+                }
+                eprintln!("PERF n={n}: ef={ef} ann 单次 {:?}，recall@10 = {:.3}", t.elapsed() / queries.len() as u32, hit as f32 / (queries.len() * 10) as f32);
+            }
+            idx.ef_search = saved.1;
+        }
+    }
+
+    /// 更接近真实 embedding 的测量：数据围绕若干簇中心分布，查询是数据点加一点扰动（真实查询总是靠近某些文档）。
+    /// `cargo test --release -p hippo_core --lib index::tests::perf_report_clustered -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn perf_report_clustered() {
+        use std::time::Instant;
+        let (dim, n, clusters) = (512usize, 10_000usize, 60usize);
+        let mut st = 0xfeed_beef_1234_5678u64;
+        let centers: Vec<Vec<f32>> = (0..clusters).map(|_| rand_vec(&mut st, dim)).collect();
+        let mix = |a: &[f32], noise: &[f32], w: f32| -> Vec<f32> {
+            let mut v: Vec<f32> = a.iter().zip(noise).map(|(x, y)| x + w * y).collect();
+            crate::embed::l2_normalize(&mut v);
+            v
+        };
+        let mut idx = VecIndex::new(dim);
+        let mut points: Vec<Vec<f32>> = Vec::new();
+        for i in 0..n {
+            let noise = rand_vec(&mut st, dim);
+            let v = mix(&centers[i % clusters], &noise, 1.2);
+            points.push(v.clone());
+            idx.add(v, &format!("hippo://r/{i}"), 2, 0, "x");
+        }
+        let queries: Vec<Vec<f32>> = (0..50)
+            .map(|k| {
+                let noise = rand_vec(&mut st, dim);
+                mix(&points[(k * 197) % n], &noise, 0.4)
+            })
+            .collect();
+        let all = |_: &Entry| true;
+        let truth: Vec<HashSet<u32>> = queries
+            .iter()
+            .map(|q| {
+                let mut bf: Vec<(u32, f32)> = (0..n as u32).map(|i| (i, dot(q, idx.vector(i)))).collect();
+                bf.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+                bf.iter().take(10).map(|x| x.0).collect()
+            })
+            .collect();
+        idx.brute_threshold = usize::MAX;
+        let t = Instant::now();
+        for q in &queries {
+            std::hint::black_box(idx.ann(q, 10, &all));
+        }
+        eprintln!("PERFC n={n} 聚类数据：暴力扫描单次 {:?}", t.elapsed() / queries.len() as u32);
+        idx.brute_threshold = 100;
+        for ef in [50usize, 100, 200, 400] {
+            idx.ef_search = ef;
+            let t = Instant::now();
+            let mut hit = 0;
+            for (q, tr) in queries.iter().zip(&truth) {
+                hit += idx.ann(q, 10, &all).iter().filter(|(i, _)| tr.contains(i)).count();
+            }
+            eprintln!("PERFC n={n}: ef={ef} ann 单次 {:?}，recall@10 = {:.3}", t.elapsed() / queries.len() as u32, hit as f32 / (queries.len() * 10) as f32);
         }
     }
 }
