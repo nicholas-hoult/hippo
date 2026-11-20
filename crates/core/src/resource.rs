@@ -90,7 +90,9 @@ impl Space {
         let mut files = 0usize;
         let root_uri: String;
 
-        let pick = |this: &Space, default_name: String| -> Result<String> {
+        // ensure_ext：文本 / URL 没有扩展名时先补 .md 再查重。
+        // 不能先查重再补：查的是 "菜谱"，写的却是 "菜谱.md"，已有的 菜谱.md 就被静默覆盖了
+        let pick = |this: &Space, default_name: String, ensure_ext: bool| -> Result<String> {
             match &a.to {
                 Some(t) => {
                     let t = uri::normalize(t)?;
@@ -99,7 +101,13 @@ impl Space {
                     }
                     Ok(t)
                 }
-                None => Ok(this.unique_child(&parent, &uri::slug(a.name.as_deref().unwrap_or(&default_name)))),
+                None => {
+                    let mut name = uri::slug(a.name.as_deref().unwrap_or(&default_name));
+                    if ensure_ext && !name.contains('.') {
+                        name.push_str(".md");
+                    }
+                    Ok(this.unique_child(&parent, &name))
+                }
             }
         };
 
@@ -108,10 +116,7 @@ impl Space {
                 return Err(Error::invalid("文本为空"));
             }
             let default = format!("{}.md", uri::slug(&text::truncate_chars(&text::abstract_of(t, 30), 30)));
-            let mut u = pick(self, default)?;
-            if a.to.is_none() && !uri::name(&u).contains('.') {
-                u.push_str(".md");
-            }
+            let u = pick(self, default, true)?;
             self.write_file(&u, t, &wo)?;
             touched.insert(uri::parent(&u).unwrap());
             files = 1;
@@ -119,7 +124,7 @@ impl Space {
         } else if let Some(p) = &a.path {
             if p.starts_with("http://") || p.starts_with("https://") {
                 let (name, content) = fetch_url(p)?;
-                let u = pick(self, name)?;
+                let u = pick(self, name, true)?;
                 self.write_file(&u, &content, &wo)?;
                 touched.insert(uri::parent(&u).unwrap());
                 files = 1;
@@ -129,14 +134,14 @@ impl Space {
                 let src = src.canonicalize().map_err(|_| Error::not_found(format!("路径不存在: {p}")))?;
                 let base = src.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "resource".into());
                 if src.is_dir() {
-                    let u = pick(self, base)?;
+                    let u = pick(self, base, false)?;
                     self.mkdir(&u)?;
                     touched.insert(u.clone());
                     self.import_dir(&src, &u, &wo, &mut touched, &mut files)?;
                     root_uri = u;
                 } else {
                     let content = read_text_file(&src)?;
-                    let u = pick(self, base)?;
+                    let u = pick(self, base, false)?;
                     self.write_file(&u, &content, &wo)?;
                     touched.insert(uri::parent(&u).unwrap());
                     files = 1;
@@ -287,6 +292,9 @@ impl Space {
 
 /// 解析 SKILL.md frontmatter：返回 (name, description, 正文)
 pub fn parse_skill(md: &str) -> (Option<String>, String, String) {
+    // Windows 编辑器保存的文件是 \r\n，先统一成 \n，否则 "---\r\n" 认不出 frontmatter
+    let md = md.replace("\r\n", "\n");
+    let md = md.as_str();
     let mut name = None;
     let mut desc = String::new();
     let mut body = md.to_string();
@@ -318,6 +326,7 @@ impl Space {
         let root = self.unique_child(&parent, &uri::slug_keep_ext(name));
         let wo = WriteOpts { meta: Some(json!({"reason": reason, "imported_at": crate::util::now()})), no_index: false };
         let mut touched = BTreeSet::new();
+        let mut written = 0usize;
         self.mkdir(&root)?;
         touched.insert(root.clone());
         for (rel, content) in files {
@@ -330,10 +339,11 @@ impl Space {
             }
             self.write_file(&u, content, &wo)?;
             touched.insert(uri::parent(&u).unwrap());
+            written += 1;
         }
         let dirs: Vec<String> = touched.into_iter().collect();
         self.refresh_dirs(&dirs)?;
-        Ok(json!({"root_uri": root, "files": files.len(), "status": "done"}))
+        Ok(json!({"root_uri": root, "files": written, "status": "done"}))
     }
 }
 
@@ -387,5 +397,193 @@ mod tests {
         assert_eq!(n.unwrap(), "pdf-tool");
         assert_eq!(d, "处理 PDF");
         assert!(b.starts_with("# 正文"));
+    }
+
+    // 为什么补这些：导入是数据进入系统的唯一入口。错了在界面上表现为：重名文件互相覆盖、
+    // 隐藏目录 / 二进制 / 超大文件被塞进库、导入报告的文件数和实际不符、技能因换行符不同而导不进去。
+
+    fn space() -> Space {
+        let cfg = Config::offline_default();
+        let dim = cfg.embedding.dimension;
+        Space::open_memory(Arc::new(crate::embed::HashEmbedder::new(dim)), None, Arc::new(cfg)).unwrap()
+    }
+
+    fn tmp(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("hippo-res-{tag}-{}", crate::util::gen_id("")));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn add_path(s: &Space, p: &std::path::Path) -> Result<Value> {
+        s.add_resource(&AddResource { path: Some(p.to_string_lossy().into_owned()), ..Default::default() })
+    }
+
+    #[test]
+    fn text_import_names_files_and_avoids_collisions() {
+        let s = space();
+        let a = s.add_resource(&AddResource { text: Some("红烧肉的做法".into()), name: Some("菜谱".into()), ..Default::default() }).unwrap();
+        assert_eq!(a["root_uri"], "hippo://resources/菜谱.md", "没有扩展名时补 .md");
+        let b = s.add_resource(&AddResource { text: Some("另一份".into()), name: Some("菜谱".into()), ..Default::default() }).unwrap();
+        assert_eq!(b["root_uri"], "hippo://resources/菜谱_1.md", "重名不覆盖，自动加序号");
+        let c = s.add_resource(&AddResource { text: Some("第三份".into()), name: Some("菜谱".into()), ..Default::default() }).unwrap();
+        assert_eq!(c["root_uri"], "hippo://resources/菜谱_2.md");
+        assert_eq!(s.require("hippo://resources/菜谱.md").unwrap().content, "红烧肉的做法", "第一份没被覆盖");
+        let n = s.add_resource(&AddResource { text: Some("没有名字的文本".into()), ..Default::default() }).unwrap();
+        assert!(n["root_uri"].as_str().unwrap().ends_with(".md"), "{n}");
+        // 带扩展名的名字：序号插在扩展名前
+        s.add_resource(&AddResource { text: Some("x".into()), name: Some("a.txt".into()), ..Default::default() }).unwrap();
+        let d = s.add_resource(&AddResource { text: Some("y".into()), name: Some("a.txt".into()), ..Default::default() }).unwrap();
+        assert_eq!(d["root_uri"], "hippo://resources/a_1.txt");
+    }
+
+    #[test]
+    fn invalid_requests_are_rejected_with_clear_errors() {
+        let s = space();
+        assert!(s.add_resource(&AddResource::default()).is_err(), "既没有 path 也没有 text");
+        assert!(s.add_resource(&AddResource { text: Some("   \n ".into()), ..Default::default() }).is_err(), "空白文本");
+        assert!(add_path(&s, std::path::Path::new("/不存在/的/路径")).is_err());
+        s.add_resource(&AddResource { text: Some("a".into()), to: Some("hippo://resources/fixed.md".into()), ..Default::default() }).unwrap();
+        let e = s.add_resource(&AddResource { text: Some("b".into()), to: Some("hippo://resources/fixed.md".into()), ..Default::default() }).unwrap_err();
+        assert!(e.to_string().contains("已存在"), "指定 to 时不自动改名，直接报已存在：{e}");
+        assert_eq!(s.require("hippo://resources/fixed.md").unwrap().content, "a");
+        let e = s.add_resource(&AddResource { text: Some("b".into()), to: Some("hippo://resources/../x".into()), ..Default::default() });
+        assert!(e.is_err(), "to 里不许有 ..");
+    }
+
+    #[test]
+    fn dir_import_skips_hidden_build_binary_empty_and_oversize_files() {
+        let root = tmp("skip");
+        let d = root.join("proj");
+        for sub in ["src", "node_modules/pkg", ".git", "target", "docs/deep"] {
+            std::fs::create_dir_all(d.join(sub)).unwrap();
+        }
+        std::fs::write(d.join("README.md"), "# 项目说明\n正文").unwrap();
+        std::fs::write(d.join("src/main.rs"), "fn main() {}").unwrap();
+        std::fs::write(d.join("docs/deep/guide.md"), "深层文档").unwrap();
+        std::fs::write(d.join("node_modules/pkg/index.js"), "不该导入").unwrap();
+        std::fs::write(d.join(".git/config"), "不该导入").unwrap();
+        std::fs::write(d.join("target/out.txt"), "不该导入").unwrap();
+        std::fs::write(d.join(".hidden.md"), "隐藏文件不该导入").unwrap();
+        std::fs::write(d.join("blank.md"), "  \n\n").unwrap();
+        std::fs::write(d.join("bin.dat"), [0u8, 1, 2, 255, 0]).unwrap();
+        std::fs::write(d.join("latin1.txt"), [0xE9u8, 0xE8, 0xE0]).unwrap();
+        std::fs::write(d.join("huge.txt"), vec![b'a'; (MAX_FILE + 1) as usize]).unwrap();
+        let s = space();
+        let r = add_path(&s, &d).unwrap();
+        assert_eq!(r["root_uri"], "hippo://resources/proj");
+        assert_eq!(r["files"], 3, "只导入 README / main.rs / guide.md：{r}");
+        for ok in ["README.md", "src/main.rs", "docs/deep/guide.md"] {
+            assert!(s.exists(&format!("hippo://resources/proj/{ok}")), "缺少 {ok}");
+        }
+        for bad in ["node_modules", ".git", "target", ".hidden.md", "blank.md", "bin.dat", "latin1.txt", "huge.txt"] {
+            assert!(!s.exists(&format!("hippo://resources/proj/{bad}")), "{bad} 不应被导入");
+        }
+        // 目录摘要汇总了子项
+        assert!(s.require("hippo://resources/proj").unwrap().abstract_.contains("docs") || s.require("hippo://resources/proj").unwrap().abstract_.contains("README"));
+        // 再导一次同一个目录：自动换名，不覆盖
+        let r2 = add_path(&s, &d).unwrap();
+        assert_eq!(r2["root_uri"], "hippo://resources/proj_1");
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn file_names_are_slugged_and_html_becomes_text() {
+        let root = tmp("slug");
+        std::fs::write(root.join("my file (1).md"), "内容").unwrap();
+        std::fs::write(root.join("page.html"), "<html><body><h1>标题</h1><p>正文<script>alert(1)</script></p></body></html>").unwrap();
+        let s = space();
+        add_path(&s, &root).unwrap();
+        let base = format!("hippo://resources/{}", root.file_name().unwrap().to_string_lossy());
+        let names: Vec<String> = s.children(&base).unwrap().into_iter().map(|c| c.name).collect();
+        assert!(names.contains(&"my_file_1_.md".to_string()) || names.iter().any(|n| n.starts_with("my_file")), "空格和括号被替换成 _：{names:?}");
+        let page = s.require(&format!("{base}/page.html")).unwrap().content;
+        assert!(page.contains("标题") && page.contains("正文"), "{page}");
+        assert!(!page.contains("<h1>") && !page.contains("alert(1)"), "标签和脚本不应进入正文：{page}");
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn single_binary_file_is_an_error_not_a_silent_skip() {
+        let root = tmp("bin");
+        let f = root.join("a.bin");
+        std::fs::write(&f, [0u8, 1, 2]).unwrap();
+        let e = add_path(&space(), &f).unwrap_err();
+        assert!(e.to_string().contains("二进制"), "单文件导入失败要明确报错：{e}");
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn add_files_reports_what_was_actually_written() {
+        let s = space();
+        let files = vec![("a.md".to_string(), "内容 a".to_string()), ("sub/b.md".to_string(), "内容 b".to_string()), ("blank.md".to_string(), "  ".to_string())];
+        let r = s.add_files("hippo://resources", "upload", &files, "测试").unwrap();
+        assert_eq!(r["root_uri"], "hippo://resources/upload");
+        assert!(s.exists("hippo://resources/upload/sub/b.md"));
+        assert!(!s.exists("hippo://resources/upload/blank.md"), "空内容不写入");
+        assert_eq!(r["files"], 2, "报告的文件数要等于实际写入的数量：{r}");
+        assert!(s.add_files("hippo://resources", "x", &[], "").is_err());
+        // 路径穿越片段被丢弃，文件仍落在导入根之内
+        let evil = vec![("../../user/pwn.md".to_string(), "x".to_string())];
+        let r = s.add_files("hippo://resources", "evil", &evil, "").unwrap();
+        assert!(!s.exists("hippo://user/pwn.md"));
+        assert!(s.exists("hippo://resources/evil/user/pwn.md"), "{r}");
+    }
+
+    #[test]
+    fn parse_skill_handles_missing_frontmatter_and_crlf() {
+        let (n, d, b) = parse_skill("# 只有正文\n");
+        assert!(n.is_none() && d.is_empty() && b == "# 只有正文\n");
+        let (n, ..) = parse_skill("---\nname: x\n没有结束标记");
+        assert!(n.is_none(), "frontmatter 没闭合时不当成元数据");
+        let (n, d, _) = parse_skill("---\nname: 'quoted'\ndescription: 处理: PDF 与 Word\n---\nbody");
+        assert_eq!(n.unwrap(), "quoted");
+        assert_eq!(d, "处理: PDF 与 Word", "描述里带冒号也完整保留");
+        // Windows 编辑器保存的 SKILL.md 是 \r\n 换行
+        let (n, d, b) = parse_skill("---\r\nname: win-skill\r\ndescription: 来自 Windows\r\n---\r\n# 正文\r\n");
+        assert_eq!(n.as_deref(), Some("win-skill"), "CRLF 的 SKILL.md 也要能解析出 name");
+        assert_eq!(d, "来自 Windows");
+        assert!(b.starts_with("# 正文"), "{b:?}");
+    }
+
+    #[test]
+    fn add_skill_from_text_and_directory() {
+        let s = space();
+        let md = "---\nname: PDF Tool\ndescription: 处理 PDF 文件\n---\n# 用法\n先抽文字再整理\n";
+        let r = s.add_skill("bot", md).unwrap();
+        assert_eq!(r["uri"], "hippo://agent/bot/skills/PDF_Tool");
+        assert_eq!(s.require("hippo://agent/bot/skills/PDF_Tool/SKILL.md").unwrap().abstract_, "处理 PDF 文件", "技能的 L0 是 description");
+        // 重新添加同名技能是更新，不报错
+        let md2 = md.replace("先抽文字再整理", "新的用法");
+        s.add_skill("bot", &md2).unwrap();
+        assert!(s.require("hippo://agent/bot/skills/PDF_Tool/SKILL.md").unwrap().content.contains("新的用法"));
+        // 缺 name 报错，且不留下目录
+        assert!(s.add_skill("bot", "---\ndescription: 没名字\n---\n正文").is_err());
+        assert!(s.add_skill("bot", "随便一段没有 frontmatter 的文字").is_err());
+        // 目录形式：附带的其他文本文件一起导入，隐藏文件和 SKILL.md 本身不重复
+        let d = tmp("skill");
+        std::fs::write(d.join("SKILL.md"), "---\nname: dir-skill\ndescription: 目录技能\n---\n正文").unwrap();
+        std::fs::write(d.join("helper.py"), "print('hi')").unwrap();
+        std::fs::write(d.join(".secret"), "不导入").unwrap();
+        let r = s.add_skill("bot", &d.to_string_lossy()).unwrap();
+        assert_eq!(r["files"], 2, "{r}");
+        assert!(s.exists("hippo://agent/bot/skills/dir-skill/helper.py"));
+        assert!(!s.exists("hippo://agent/bot/skills/dir-skill/.secret"));
+        std::fs::remove_dir_all(&d).ok();
+        let empty = tmp("noskill");
+        assert!(s.add_skill("bot", &empty.to_string_lossy()).is_err(), "目录里没有 SKILL.md");
+        std::fs::remove_dir_all(empty).ok();
+    }
+
+    #[test]
+    fn set_abstract_updates_node_and_respects_no_index() {
+        let s = space();
+        s.write_file("hippo://resources/a.md", "正文", &WriteOpts::default()).unwrap();
+        s.set_abstract("hippo://resources/a.md", "新的摘要").unwrap();
+        assert_eq!(s.require("hippo://resources/a.md").unwrap().abstract_, "新的摘要");
+        assert!(s.set_abstract("hippo://resources/none.md", "x").is_err());
+        s.write_file("hippo://session/s/raw.jsonl", "消息", &WriteOpts { no_index: true, meta: Some(json!({"no_index": true})) }).unwrap();
+        s.set_abstract("hippo://session/s/raw.jsonl", "摘要").unwrap();
+        let n: i64 = s.conn.lock().unwrap().query_row("SELECT count(*) FROM vectors WHERE uri='hippo://session/s/raw.jsonl'", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 0, "no_index 的文件改摘要也不能偷偷建向量");
     }
 }
