@@ -423,4 +423,144 @@ mod tests {
         let r = idx.search(&q, "unique_token", 2, 0.9, &|_| true);
         assert_eq!(idx.entry(r[0].0).uri, "hippo://b");
     }
+
+    fn small_index() -> VecIndex {
+        let mut idx = VecIndex::new(4);
+        idx.add(vec![1.0, 0.0, 0.0, 0.0], "hippo://a", 2, 0, "alpha beta");
+        idx.add(vec![0.0, 1.0, 0.0, 0.0], "hippo://b", 2, 0, "gamma delta");
+        idx.add(vec![0.0, 0.0, 1.0, 0.0], "hippo://c", 2, 0, "epsilon zeta");
+        idx
+    }
+
+    // 为什么补这些：索引是检索的底座，空库、k 过大、墓碑、窄过滤回退这些边界错了，
+    // 界面上表现为搜索崩溃、已删除的文件还能搜到、或带过滤的检索漏结果。
+
+    #[test]
+    fn empty_index_and_oversized_k_are_safe() {
+        let idx = VecIndex::new(4);
+        assert!(idx.is_empty());
+        assert!(idx.search(&[1.0, 0.0, 0.0, 0.0], "anything", 10, 0.5, &|_| true).is_empty());
+        let idx = small_index();
+        assert_eq!(idx.len(), 3);
+        let r = idx.search(&[1.0, 0.0, 0.0, 0.0], "alpha", 100, 0.5, &|_| true);
+        assert_eq!(r.len(), 3, "k 大于条目数时返回全部存活条目，不重复");
+    }
+
+    #[test]
+    fn zero_bm25_weight_is_pure_vector_order() {
+        let idx = small_index();
+        // 向量指向 a，但文本词只出现在 c：w=0 时必须只看向量
+        let r = idx.search(&[1.0, 0.0, 0.0, 0.0], "epsilon", 3, 0.0, &|_| true);
+        assert_eq!(idx.entry(r[0].0).uri, "hippo://a");
+        // w=1 时只看词：c 排第一
+        let r = idx.search(&[1.0, 0.0, 0.0, 0.0], "epsilon", 3, 1.0, &|_| true);
+        assert_eq!(idx.entry(r[0].0).uri, "hippo://c");
+    }
+
+    #[test]
+    fn tombstoned_entries_never_surface_in_vector_or_text_search() {
+        let mut idx = small_index();
+        assert_eq!(idx.remove_uri_tree("hippo://a"), 1);
+        assert_eq!(idx.len(), 2);
+        assert_eq!(idx.remove_uri_tree("hippo://a"), 0, "重复删除不应再计数");
+        let by_vec = idx.search(&[1.0, 0.0, 0.0, 0.0], "", 10, 0.0, &|_| true);
+        assert!(by_vec.iter().all(|(id, _)| idx.entry(*id).uri != "hippo://a"));
+        let by_text = idx.search(&[0.0, 0.0, 0.0, 1.0], "alpha beta", 10, 1.0, &|_| true);
+        assert!(by_text.iter().all(|(id, _)| idx.entry(*id).uri != "hippo://a"), "BM25 也不能返回墓碑");
+    }
+
+    #[test]
+    fn removing_l0_clears_its_lookup_and_readding_gets_a_fresh_id() {
+        let mut idx = VecIndex::new(4);
+        let old = idx.add(vec![1.0, 0.0, 0.0, 0.0], "hippo://a", 0, 0, "v1");
+        assert_eq!(idx.l0_of("hippo://a"), Some(old));
+        idx.remove_uri_tree("hippo://a");
+        assert_eq!(idx.l0_of("hippo://a"), None);
+        let new = idx.add(vec![0.0, 1.0, 0.0, 0.0], "hippo://a", 0, 0, "v2");
+        assert_ne!(old, new);
+        assert_eq!(idx.l0_of("hippo://a"), Some(new), "重写文件后 L0 指向新向量");
+    }
+
+    #[test]
+    fn retarget_only_moves_the_named_subtree() {
+        let mut idx = VecIndex::new(4);
+        idx.add(vec![1.0, 0.0, 0.0, 0.0], "hippo://a/x", 0, 0, "x");
+        idx.add(vec![0.0, 1.0, 0.0, 0.0], "hippo://a2/y", 0, 0, "y");
+        idx.retarget("hippo://a", "hippo://b");
+        assert!(idx.l0_of("hippo://b/x").is_some());
+        assert!(idx.l0_of("hippo://a2/y").is_some(), "前缀相同但不是子路径的兄弟目录不能被误改");
+        assert!(idx.l0_of("hippo://b2/y").is_none());
+    }
+
+    #[test]
+    fn repeated_query_terms_do_not_inflate_bm25() {
+        let idx = small_index();
+        let one = idx.search(&[0.0, 0.0, 0.0, 1.0], "alpha", 3, 1.0, &|_| true);
+        let many = idx.search(&[0.0, 0.0, 0.0, 1.0], "alpha alpha alpha", 3, 1.0, &|_| true);
+        assert_eq!(one[0].0, many[0].0);
+        assert!((one[0].1 - many[0].1).abs() < 1e-6, "重复词只算一次：{} vs {}", one[0].1, many[0].1);
+    }
+
+    #[test]
+    fn narrow_filter_on_hnsw_path_falls_back_to_exact_scan() {
+        let mut idx = VecIndex::new(16);
+        idx.brute_threshold = 50; // 条目远多于阈值，走 HNSW
+        let mut st = 7u64;
+        for i in 0..1500 {
+            let v = rand_vec(&mut st, 16);
+            idx.add(v, &format!("hippo://r/{i}"), 2, 0, "x");
+        }
+        let q = rand_vec(&mut st, 16);
+        // 只有 3 条满足过滤：图搜索捞不够，必须回退到精确扫描并全部找回
+        let narrow = |e: &Entry| matches!(e.uri.as_str(), "hippo://r/10" | "hippo://r/777" | "hippo://r/1499");
+        let r = idx.ann(&q, 10, &narrow);
+        assert_eq!(r.len(), 3, "窄过滤下不能漏结果：{r:?}");
+    }
+
+    #[test]
+    #[should_panic(expected = "向量维度不符")]
+    fn adding_a_wrong_dimension_vector_panics_loudly() {
+        let mut idx = VecIndex::new(4);
+        idx.add(vec![1.0, 0.0], "hippo://a", 2, 0, "x");
+    }
+
+    /// 性能测量，不在常规测试里跑：
+    /// `cargo test --release -p hippo_core --lib index::tests::perf_report -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn perf_report() {
+        use std::time::Instant;
+        let dim = 512;
+        let mut idx = VecIndex::new(dim);
+        let mut st = 0x1234_5678_9abc_def0u64;
+        for n in [2_000usize, 10_000, 30_000] {
+            let t = Instant::now();
+            while idx.vecs.len() < n {
+                let v = rand_vec(&mut st, dim);
+                let i = idx.vecs.len();
+                idx.add(v, &format!("hippo://r/{i}"), 2, 0, &format!("文档 {i} token{}", i % 97));
+            }
+            let build = t.elapsed();
+            let queries: Vec<Vec<f32>> = (0..50).map(|_| rand_vec(&mut st, dim)).collect();
+            let all = |_: &Entry| true;
+            let t = Instant::now();
+            for q in &queries {
+                std::hint::black_box(idx.ann(q, 10, &all));
+            }
+            let ann = t.elapsed() / queries.len() as u32;
+            let t = Instant::now();
+            for q in &queries {
+                std::hint::black_box(idx.search(q, "token7 文档", 10, 0.25, &all));
+            }
+            let hybrid = t.elapsed() / queries.len() as u32;
+            let mut hit = 0;
+            for q in &queries {
+                let got: HashSet<u32> = idx.ann(q, 10, &all).into_iter().map(|x| x.0).collect();
+                let mut bf: Vec<(u32, f32)> = (0..n as u32).map(|i| (i, dot(q, idx.vector(i)))).collect();
+                bf.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+                hit += bf.iter().take(10).filter(|(i, _)| got.contains(i)).count();
+            }
+            eprintln!("PERF n={n} dim={dim}: 累计建索引 {build:?}；ann 单次 {ann:?}；混合检索单次 {hybrid:?}；recall@10 = {:.3}", hit as f32 / (queries.len() * 10) as f32);
+        }
+    }
 }

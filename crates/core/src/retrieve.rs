@@ -296,3 +296,175 @@ impl Space {
         plan
     }
 }
+
+// 为什么单独测：检索是产品核心，find 的范围过滤、类型过滤、阈值、条数限制和 search 的查询规划
+// 全靠这里的规则；错了在界面上表现为：搜到不该看的目录（session / temp / 越权根）、
+// limit 不生效、全局命中被目录分数压没，或子问题没拆开导致多问题查询只命中一半。
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use crate::embed::HashEmbedder;
+    use crate::space::WriteOpts;
+    use std::sync::Arc;
+
+    fn space() -> Space {
+        let cfg = Config::offline_default();
+        let dim = cfg.embedding.dimension;
+        Space::open_memory(Arc::new(HashEmbedder::new(dim)), None, Arc::new(cfg)).unwrap()
+    }
+
+    fn put(s: &Space, u: &str, text: &str) {
+        // 与导入的真实路径一致：写完刷新祖先目录的摘要和向量，目录才可能被检索到
+        s.write_and_refresh(u, text, &WriteOpts::default()).unwrap();
+    }
+
+    fn req(q: &str) -> FindReq {
+        FindReq { query: q.into(), limit: 10, ..Default::default() }
+    }
+
+    fn uris(r: &FindResult) -> Vec<String> {
+        r.hits().into_iter().map(|h| h.uri.clone()).collect()
+    }
+
+    fn hit(u: &str, score: f32) -> Hit {
+        Hit { uri: u.into(), context_type: uri::context_type(u).into(), is_dir: false, level: 2, score, abstract_: String::new(), snippet: String::new(), match_reason: "global".into() }
+    }
+
+    #[test]
+    fn from_hits_buckets_by_type_and_sorts_by_score() {
+        let r = FindResult::from_hits(
+            vec![hit("hippo://resources/a.md", 0.2), hit("hippo://agent/memories/m.md", 0.9), hit("hippo://agent/skills/s", 0.5), hit("hippo://resources/b.md", 0.7)],
+            vec![],
+        );
+        assert_eq!(r.total, 4);
+        assert_eq!(r.memories.len(), 1);
+        assert_eq!(r.skills.len(), 1);
+        assert_eq!(r.resources.iter().map(|h| h.uri.as_str()).collect::<Vec<_>>(), ["hippo://resources/b.md", "hippo://resources/a.md"], "同一类内按分数降序");
+        let all: Vec<f32> = r.hits().iter().map(|h| h.score).collect();
+        assert_eq!(all, [0.9, 0.7, 0.5, 0.2], "hits() 跨类按分数降序");
+    }
+
+    #[test]
+    fn priority_queue_pops_higher_score_first_and_breaks_ties_by_smaller_uri() {
+        let mut h = BinaryHeap::new();
+        h.push(Pq(0.5, "hippo://resources/z".into()));
+        h.push(Pq(0.9, "hippo://resources/m".into()));
+        h.push(Pq(0.5, "hippo://resources/a".into()));
+        let order: Vec<String> = std::iter::from_fn(|| h.pop().map(|p| p.1)).collect();
+        assert_eq!(order, ["hippo://resources/m", "hippo://resources/a", "hippo://resources/z"], "同分时按 URI 字典序，保证结果稳定可复现");
+    }
+
+    #[test]
+    fn plan_without_llm_splits_sub_questions_and_drops_short_pieces() {
+        let s = space();
+        let plan = s.plan_queries("怎么做红烧肉；如何加速向量检索", &[], None);
+        let qs: Vec<(&str, i64)> = plan.iter().map(|p| (p["query"].as_str().unwrap(), p["priority"].as_i64().unwrap())).collect();
+        assert_eq!(qs, [("怎么做红烧肉；如何加速向量检索", 1), ("怎么做红烧肉", 2), ("如何加速向量检索", 2)], "整句优先级 1 在前，子问题优先级 2");
+        // 拆出来不足 4 个字的碎片不算子问题；只剩一段时不拆
+        let plan = s.plan_queries("怎么做红烧肉；好", &[], None);
+        assert_eq!(plan.len(), 1, "只有一个够长的片段时不应拆分");
+    }
+
+    #[test]
+    fn plan_without_llm_appends_recent_session_context_in_order() {
+        let s = space();
+        let ctx: Vec<String> = ["第一条", "第二条", "第三条", "第四条"].iter().map(|x| x.to_string()).collect();
+        let plan = s.plan_queries("红烧肉", &ctx, None);
+        let last = plan.last().unwrap();
+        assert_eq!(last["priority"], 3);
+        let q = last["query"].as_str().unwrap();
+        assert!(q.starts_with("红烧肉 "), "{q}");
+        assert!(!q.contains("第一条"), "只取最近 3 条：{q}");
+        assert!(q.find("第二条").unwrap() < q.find("第四条").unwrap(), "上下文保持原有先后顺序：{q}");
+    }
+
+    #[test]
+    fn blank_query_returns_nothing() {
+        let s = space();
+        put(&s, "hippo://resources/a.md", "红烧肉的做法");
+        assert!(s.find(&req("   ")).unwrap().hits().is_empty());
+        assert!(s.find(&req("")).unwrap().hits().is_empty());
+    }
+
+    #[test]
+    fn find_ranks_matching_file_first_and_never_returns_dirs_by_default() {
+        let s = space();
+        put(&s, "hippo://resources/cook/meat.md", "红烧肉的做法：五花肉焯水，加冰糖炒糖色，小火慢炖");
+        put(&s, "hippo://resources/tech/index.md", "向量索引使用 HNSW 近似最近邻搜索加速相似度检索");
+        let r = s.find(&req("红烧肉怎么做")).unwrap();
+        let top = r.hits();
+        assert_eq!(top[0].uri, "hippo://resources/cook/meat.md");
+        assert!(top.iter().all(|h| !h.is_dir), "默认只返回文件");
+        let r = s.find(&FindReq { include_dirs: true, ..req("红烧肉怎么做") }).unwrap();
+        assert!(r.hits().iter().any(|h| h.is_dir), "include_dirs 时目录也会出现在结果里");
+    }
+
+    #[test]
+    fn find_respects_target_uri_scope() {
+        let s = space();
+        put(&s, "hippo://resources/cook/meat.md", "红烧肉的做法");
+        put(&s, "hippo://resources/other/meat2.md", "红烧肉的另一种做法");
+        let r = s.find(&FindReq { target_uri: Some("hippo://resources/cook".into()), ..req("红烧肉") }).unwrap();
+        assert_eq!(uris(&r), ["hippo://resources/cook/meat.md"]);
+    }
+
+    #[test]
+    fn find_respects_tenant_roots() {
+        let s = space();
+        put(&s, "hippo://resources/public/a.md", "红烧肉的做法");
+        put(&s, "hippo://resources/secret/b.md", "红烧肉的秘方");
+        let r = s.find(&FindReq { roots: vec!["hippo://resources/public".into()], ..req("红烧肉") }).unwrap();
+        assert_eq!(uris(&r), ["hippo://resources/public/a.md"], "租户可见根之外的内容不能被检索到");
+    }
+
+    #[test]
+    fn find_never_searches_session_or_temp() {
+        let s = space();
+        put(&s, "hippo://resources/a.md", "红烧肉的做法");
+        put(&s, "hippo://temp/t.md", "红烧肉的草稿");
+        put(&s, "hippo://session/default/s1/note.md", "红烧肉的聊天记录");
+        let r = s.find(&req("红烧肉")).unwrap();
+        assert_eq!(uris(&r), ["hippo://resources/a.md"], "session / temp 不参与检索");
+    }
+
+    #[test]
+    fn find_filters_by_context_type() {
+        let s = space();
+        put(&s, "hippo://resources/a.md", "红烧肉的做法");
+        put(&s, "hippo://agent/memories/m.md", "用户喜欢吃红烧肉");
+        let m = s.find(&FindReq { context_type: Some("memory".into()), ..req("红烧肉") }).unwrap();
+        assert_eq!(uris(&m), ["hippo://agent/memories/m.md"]);
+        assert_eq!(m.memories.len(), 1);
+        let r = s.find(&FindReq { context_type: Some("resource".into()), ..req("红烧肉") }).unwrap();
+        assert_eq!(uris(&r), ["hippo://resources/a.md"]);
+    }
+
+    #[test]
+    fn find_limit_and_threshold() {
+        let s = space();
+        for i in 0..6 {
+            put(&s, &format!("hippo://resources/d/f{i}.md"), &format!("红烧肉的做法第{i}种"));
+        }
+        let r = s.find(&FindReq { limit: 3, ..req("红烧肉的做法") }).unwrap();
+        assert_eq!(r.hits().len(), 3, "limit 生效");
+        let scores: Vec<f32> = r.hits().iter().map(|h| h.score).collect();
+        assert!(scores.windows(2).all(|w| w[0] >= w[1]), "按分数降序：{scores:?}");
+        let r = s.find(&FindReq { score_threshold: Some(0.999), ..req("完全无关的量子力学") }).unwrap();
+        assert!(r.hits().is_empty(), "高阈值下不相关的内容不返回");
+    }
+
+    #[test]
+    fn search_merges_sub_queries_and_respects_limit() {
+        let s = space();
+        put(&s, "hippo://resources/cook/meat.md", "红烧肉的做法：五花肉焯水，加冰糖炒糖色");
+        put(&s, "hippo://resources/tech/index.md", "向量索引使用 HNSW 近似最近邻搜索加速相似度检索");
+        let r = s.search(&req("红烧肉怎么做；向量索引如何加速检索"), &[]).unwrap();
+        let u = uris(&r);
+        assert!(u.contains(&"hippo://resources/cook/meat.md".to_string()), "{u:?}");
+        assert!(u.contains(&"hippo://resources/tech/index.md".to_string()), "两个子问题各命中一个文件：{u:?}");
+        assert!(r.query_plan.len() >= 3, "查询规划应留在结果里便于排查：{:?}", r.query_plan);
+        let r = s.search(&FindReq { limit: 1, ..req("红烧肉怎么做；向量索引如何加速检索") }, &[]).unwrap();
+        assert_eq!(r.hits().len(), 1);
+    }
+}
