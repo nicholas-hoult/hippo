@@ -3,6 +3,7 @@
 
 use crate::app::Workbench;
 use gpui_kit::*;
+use serde_json::json;
 use std::time::Duration;
 
 pub fn run(window: AnyWindowHandle, wb: Entity<Workbench>, dir: String, cx: &mut App) {
@@ -185,6 +186,20 @@ pub fn run(window: AnyWindowHandle, wb: Entity<Workbench>, dir: String, cx: &mut
         let _ = cx.update_window(window, |_, window, cx| wb.update(cx, |w, cx| w.open_memory(window, cx)));
         wait(1200).await;
         shot("06-memory", cx);
+        // 提取预览：填一段对话，触发 memories.preview（没配 VLM 时按规则提取）
+        let _ = cx.update_window(window, |_, window, cx| {
+            wb.update(cx, |w, cx| {
+                if let Some(m) = w.memory_mut() {
+                    let input = m.preview_in.clone();
+                    input.update(cx, |e, cx| e.set_value("user: 我喜欢喝不加糖的美式咖啡，我叫小明，住在北京\nassistant: 好的，记住了", window, cx));
+                }
+                w.backend.call(crate::worker::Tag::MemPreview, "memories.preview", json!({"messages": [
+                    {"role": "user", "content": "我喜欢喝不加糖的美式咖啡，我叫小明，住在北京"},
+                    {"role": "assistant", "content": "好的，记住了"}]}));
+            })
+        });
+        wait(1500).await;
+        shot("06b-memory-preview", cx);
         let _ = cx.update_window(window, |_, window, cx| wb.update(cx, |w, cx| w.open_admin(window, cx)));
         wait(1500).await;
         shot("07-admin", cx);

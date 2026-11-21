@@ -24,6 +24,15 @@ const CATEGORIES: [(&str, &str, &str, bool); 6] = [
     ("智能体记忆", "patterns", "patterns", false),
 ];
 
+/// 提取预览的结果提示。没提取到东西时说明原因：没配 VLM 只按规则提取，配置后更准
+pub fn preview_summary(count: usize, vlm_configured: bool) -> String {
+    match (count, vlm_configured) {
+        (0, true) => "没有提取到值得长期记住的内容（仅预览，未写入）".to_string(),
+        (0, false) => "没有提取到值得长期记住的内容。未配置 VLM，只按规则提取，配置 VLM 后更准（仅预览，未写入）".to_string(),
+        (n, _) => format!("提取出 {n} 条候选记忆（仅预览，未写入）"),
+    }
+}
+
 pub fn category_uri(index: usize, user: &str, agent: &str) -> String {
     let (group, _, rel, _) = CATEGORIES[index];
     if group == "用户记忆" { format!("hippo://user/{user}/memories/{rel}") } else { format!("hippo://agent/{agent}/memories/{rel}") }
@@ -121,7 +130,7 @@ impl Workbench {
                 if let Some(m) = self.memory_mut() {
                     let text = match res {
                         Ok(v) => v.as_str().unwrap_or("").to_string(),
-                        Err(e) if e.contains("NOT_FOUND") => "这里还没有记忆。\n\n提交会话（commit）后，系统会把长期记忆写到这个位置。".to_string(),
+                        Err(e) if e.contains("NOT_FOUND") => "这里还没有记忆。\n\n在「会话」页点「提交归档」后，系统会把长期记忆写到这个位置。".to_string(),
                         Err(e) => format!("读取失败：{e}"),
                     };
                     m.open = Some(uri);
@@ -130,11 +139,12 @@ impl Workbench {
                 }
             }
             Tag::MemPreview => {
+                let vlm = self.status.as_ref().and_then(|st| st["vlm"].as_bool()).unwrap_or(false);
                 if let Some(m) = self.memory_mut() {
                     match res {
                         Ok(v) => {
                             m.candidates = v.as_array().map(|a| a.iter().map(|c| (jstr(c, "category"), jstr(c, "title"), jstr(c, "content"))).collect()).unwrap_or_default();
-                            m.preview_msg = Some((false, format!("提取出 {} 条候选记忆（仅预览，未写入）", m.candidates.len())));
+                            m.preview_msg = Some((false, preview_summary(m.candidates.len(), vlm)));
                         }
                         Err(e) => m.preview_msg = Some((true, format!("提取失败：{e}"))),
                     }
@@ -265,6 +275,7 @@ impl Workbench {
                             .h_full()
                             .overflow_y_scroll()
                             .gap_1p5()
+                            .when(candidates.is_empty(), |d| d.child(div().p_2().text_sm().text_color(theme.muted_foreground).child("点「提取」后，候选记忆会显示在这里。这里只是预览，不会写入记忆库。")))
                             .children(candidates.into_iter().map(|(cat, title, body)| {
                                 v_flex()
                                     .p_2()
@@ -299,6 +310,17 @@ mod tests {
     fn parse_messages_unprefixed_is_user() {
         assert_eq!(parse_messages("\n我叫小明\n住在北京"), vec![("user".to_string(), "我叫小明\n住在北京".to_string())]);
         assert!(parse_messages("  \n").is_empty());
+    }
+
+    // 为什么单独测：提取预览是用户判断「记忆功能到底有没有用」的唯一入口。
+    // 没提取到东西时不说原因，用户会以为功能坏了；没配 VLM 时只按规则提取，必须让人知道。
+    #[core::prelude::v1::test]
+    fn preview_summary_explains_empty_results() {
+        assert_eq!(preview_summary(3, true), "提取出 3 条候选记忆（仅预览，未写入）");
+        assert_eq!(preview_summary(3, false), "提取出 3 条候选记忆（仅预览，未写入）");
+        assert_eq!(preview_summary(0, true), "没有提取到值得长期记住的内容（仅预览，未写入）");
+        let t = preview_summary(0, false);
+        assert!(t.contains("没有提取到") && t.contains("VLM"), "没配 VLM 且没结果：要提示这是按规则提取、配置 VLM 后更准：{t}");
     }
 
     #[core::prelude::v1::test]
