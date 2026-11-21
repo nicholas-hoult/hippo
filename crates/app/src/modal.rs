@@ -95,6 +95,7 @@ impl Workbench {
                     Confirm::Rm(u) => Confirm::Rm(u.clone()),
                     Confirm::DelSession(s) => Confirm::DelSession(s.clone()),
                     Confirm::CloseTab(i) => Confirm::CloseTab(*i),
+                    Confirm::Reindex => Confirm::Reindex,
                 };
                 let theme = cx.theme().clone();
                 let body = v_flex()
@@ -108,6 +109,7 @@ impl Workbench {
                             Confirm::Rm(u) => this.backend.call(Tag::Rm(u.clone()), "fs.rm", json!({"uri": u, "recursive": true})),
                             Confirm::DelSession(s) => this.backend.call(Tag::SessDelete, "sessions.delete", json!({"session_id": s})),
                             Confirm::CloseTab(id) => this.close_tab_id(*id, cx),
+                            Confirm::Reindex => this.backend.call(Tag::Reindex, "system.reindex", json!({"wait": false})),
                         }
                         cx.notify();
                     }));

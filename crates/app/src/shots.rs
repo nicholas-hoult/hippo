@@ -203,6 +203,15 @@ pub fn run(window: AnyWindowHandle, wb: Entity<Workbench>, dir: String, cx: &mut
         let _ = cx.update_window(window, |_, window, cx| wb.update(cx, |w, cx| w.open_admin(window, cx)));
         wait(1500).await;
         shot("07-admin", cx);
+        // 重建索引要先确认
+        let _ = cx.update_window(window, |_, _, cx| wb.update(cx, |w, cx| {
+            w.modal = crate::app::Modal::Confirm { text: crate::admin::reindex_confirm_text().into(), action: crate::app::Confirm::Reindex };
+            cx.notify();
+        }));
+        wait(500).await;
+        shot("07b-admin-reindex-confirm", cx);
+        let _ = cx.update_window(window, |_, _, cx| wb.update(cx, |w, cx| { w.modal = crate::app::Modal::None; cx.notify(); }));
+        wait(300).await;
         let _ = cx.update_window(window, |_, window, cx| wb.update(cx, |w, cx| w.open_import(window, cx)));
         wait(800).await;
         shot("08-import", cx);

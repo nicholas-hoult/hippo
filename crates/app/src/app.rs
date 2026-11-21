@@ -56,6 +56,7 @@ pub enum Confirm {
     Rm(String),
     DelSession(String),
     CloseTab(u64),
+    Reindex,
 }
 
 pub enum Modal {

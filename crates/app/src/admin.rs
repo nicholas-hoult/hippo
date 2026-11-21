@@ -1,7 +1,7 @@
 //! 状态 / 管理标签：system.status 概览、任务列表、重建索引、.hippack 导出导入、配置展示。
 
 use gpui_kit::component::{
-    button::Button,
+    button::{Button, ButtonVariants as _},
     input::{Editor, EditorState, InputState},
     *,
 };
@@ -9,7 +9,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::{prelude::FluentBuilder, *};
 use serde_json::{Value, json};
 
-use crate::app::{Workbench, TabKind, new_input};
+use crate::app::{Confirm, Modal, Workbench, TabKind, new_input};
 use crate::ui;
 use crate::util::{fmt_size, fmt_time, jstr, one_line};
 use crate::worker::Tag;
@@ -23,6 +23,40 @@ pub struct AdminTab {
     pub import_parent: Entity<InputState>,
     pub force: bool,
     pub msg: Option<(bool, String)>,
+}
+
+fn raw(v: &Value) -> String {
+    one_line(&v.to_string(), 200)
+}
+
+pub fn export_message(v: &Value) -> String {
+    match (v["file"].as_str(), v["nodes"].as_u64()) {
+        (Some(f), Some(n)) => format!("已导出 {n} 个节点到 {f}"),
+        _ => format!("导出完成：{}", raw(v)),
+    }
+}
+
+pub fn import_message(v: &Value) -> String {
+    match (v["root_uri"].as_str(), v["files"].as_u64()) {
+        (Some(u), Some(n)) => format!("已导入 {n} 个文件到 {u}"),
+        _ => format!("导入完成：{}", raw(v)),
+    }
+}
+
+pub fn reindex_message(v: &Value) -> String {
+    match (v["status"].as_str(), v["reindexed"].as_u64()) {
+        (Some("accepted"), _) => "重建索引已在后台开始，进度见下方「任务」".to_string(),
+        (_, Some(n)) => format!("已重建 {n} 个文件的索引"),
+        _ => format!("重建索引：{}", raw(v)),
+    }
+}
+
+pub fn reindex_confirm_text() -> &'static str {
+    "重建索引会丢弃全部向量，并按当前 embedding 重新计算。文件很多或使用本地模型时可能需要几分钟，期间检索结果可能不完整。确定继续？"
+}
+
+pub fn tasks_empty_text() -> &'static str {
+    "暂无任务。导入、重建索引、提交归档等后台操作会出现在这里"
 }
 
 /// 概览里要显示的 (标签, 值)；纯函数，方便测试
@@ -72,6 +106,45 @@ impl Workbench {
         cx.notify();
     }
 
+    /// 选 .hippack 文件，填进「导入文件」
+    fn pick_pack_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some("选择要导入的 .hippack 文件".into()) });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(p) = paths.into_iter().next()
+            {
+                let _ = this.update_in(cx, |this, window, cx| this.set_admin_input(true, &p.to_string_lossy(), window, cx));
+            }
+        })
+        .detach();
+    }
+
+    /// 选导出目标（系统保存框），填进「导出到」；默认放在用户主目录，文件名按导出的目录名起
+    fn pick_export_target(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (name, dir) = match self.admin_mut() {
+            Some(a) => {
+                let uri = a.export_uri.read(cx).value().trim().to_string();
+                (format!("{}.hippack", crate::util::base_name(&uri)), std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir))
+            }
+            None => return,
+        };
+        let rx = cx.prompt_for_new_path(&dir, Some(&name));
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(p))) = rx.await {
+                let _ = this.update_in(cx, |this, window, cx| this.set_admin_input(false, &p.to_string_lossy(), window, cx));
+            }
+        })
+        .detach();
+    }
+
+    fn set_admin_input(&mut self, import: bool, value: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(a) = self.admin_mut() {
+            let input = if import { a.import_file.clone() } else { a.export_to.clone() };
+            input.update(cx, |i, cx| i.set_value(value.to_string(), window, cx));
+        }
+        cx.notify();
+    }
+
     fn admin_refresh(&self) {
         self.request_status();
         self.backend.call(Tag::Tasks, "tasks.list", json!({}));
@@ -79,9 +152,9 @@ impl Workbench {
     }
 
     pub fn admin_reply(&mut self, tag: Tag, res: Result<Value, String>, window: &mut Window, cx: &mut Context<Self>) {
-        let say = |a: &mut AdminTab, ok: &str, res: &Result<Value, String>| {
+        let say = |a: &mut AdminTab, fmt: fn(&Value) -> String, res: &Result<Value, String>| {
             a.msg = Some(match res {
-                Ok(v) => (false, format!("{ok}：{}", one_line(&v.to_string(), 200))),
+                Ok(v) => (false, fmt(v)),
                 Err(e) => (true, format!("失败：{e}")),
             })
         };
@@ -108,19 +181,19 @@ impl Workbench {
             }
             Tag::Reindex => {
                 if let Some(a) = self.admin_mut() {
-                    say(a, "重建索引已开始", &res);
+                    say(a, reindex_message, &res);
                 }
                 self.admin_refresh();
             }
             Tag::Export => {
                 if let Some(a) = self.admin_mut() {
-                    say(a, "导出完成", &res);
+                    say(a, export_message, &res);
                 }
             }
             Tag::PackImport => {
                 let ok = res.is_ok();
                 if let Some(a) = self.admin_mut() {
-                    say(a, "导入完成", &res);
+                    say(a, import_message, &res);
                 }
                 if ok {
                     self.tree_refresh();
@@ -153,12 +226,16 @@ impl Workbench {
                         this.admin_refresh();
                         cx.notify();
                     })))
-                    .child(Button::new("adm-reindex").small().outline().icon(IconName::Zap).label("重建索引").on_click(cx.listener(|this, _, _, cx| {
-                        this.backend.call(Tag::Reindex, "system.reindex", json!({"wait": false}));
+                    .child(Button::new("adm-reindex").small().outline().icon(IconName::Zap).label("重建索引").tooltip("丢弃全部向量并按当前 embedding 重新计算").on_click(cx.listener(|this, _, _, cx| {
+                        this.modal = Modal::Confirm {
+                            text: reindex_confirm_text().into(),
+                            action: Confirm::Reindex,
+                        };
                         cx.notify();
                     }))),
             );
 
+        let task_count = tasks.len();
         let task_rows = tasks.into_iter().take(30).enumerate().map(|(i, t)| {
             let status = jstr(&t, "status");
             let color = match status.as_str() {
@@ -178,11 +255,16 @@ impl Workbench {
                 .child(div().w(px(140.)).text_color(theme.muted_foreground).child(fmt_time(&jstr(&t, "updated_at"))))
                 .child(div().flex_1().truncate().text_color(theme.muted_foreground).child(detail))
         });
-        let tasks_sec = ui::section("任务", cx).child(v_flex().children(task_rows)).child(ui::caption("仅保存当前进程内的任务记录", cx));
+        let no_tasks = task_count == 0;
+        let tasks_sec = ui::section("任务", cx)
+            .child(v_flex().children(task_rows))
+            .when(no_tasks, |d| d.child(div().text_sm().text_color(theme.muted_foreground).child(tasks_empty_text())))
+            .child(ui::caption("仅保存当前进程内的任务记录", cx));
 
         let pack = ui::section("导出 / 导入 .hippack", cx)
             .child(ui::field("导出 URI", &export_uri, cx))
             .child(ui::field("导出到", &export_to, cx))
+            .child(div().child(Button::new("adm-export-pick").small().ghost().icon(IconName::FolderOpen).label("选择保存位置…").on_click(cx.listener(|this, _, w, cx| this.pick_export_target(w, cx)))))
             .child(div().child(Button::new("adm-export").small().outline().icon(IconName::Download).label("导出").on_click(cx.listener(|this, _, _, cx| {
                 let Some(a) = this.admin_mut() else { return };
                 let (uri, to) = (a.export_uri.read(cx).value().trim().to_string(), a.export_to.read(cx).value().trim().to_string());
@@ -195,6 +277,7 @@ impl Workbench {
             }))))
             .child(div().h(px(1.)).bg(theme.border))
             .child(ui::field("导入文件", &import_file, cx))
+            .child(div().child(Button::new("adm-import-pick").small().ghost().icon(IconName::FolderOpen).label("选择 .hippack 文件…").on_click(cx.listener(|this, _, w, cx| this.pick_pack_file(w, cx)))))
             .child(ui::field("导入到 parent", &import_parent, cx))
             .child(
                 h_flex()
@@ -234,6 +317,24 @@ impl Workbench {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // 为什么单独测：管理操作的结果是用户确认「到底做成了没有、做了多少」的唯一依据。
+    // 错了在界面上表现为：满屏原始 JSON 看不懂；重建索引点了没反应不知道是否已开始。
+    #[core::prelude::v1::test]
+    fn operation_messages_are_human_readable() {
+        assert_eq!(export_message(&json!({"file": "/tmp/docs.hippack", "nodes": 4})), "已导出 4 个节点到 /tmp/docs.hippack");
+        assert_eq!(import_message(&json!({"root_uri": "hippo://resources/kb", "files": 12})), "已导入 12 个文件到 hippo://resources/kb");
+        assert!(reindex_message(&json!({"status": "accepted", "task_id": "task_1"})).contains("任务"), "后台开始：指向任务列表");
+        assert_eq!(reindex_message(&json!({"reindexed": 41})), "已重建 41 个文件的索引");
+        // 字段缺失时退回原始内容，不能丢信息
+        assert!(export_message(&json!({"odd": 1})).contains("odd"));
+        assert!(import_message(&json!("plain")).contains("plain"));
+    }
+
+    #[core::prelude::v1::test]
+    fn empty_tasks_text_says_what_will_show_up() {
+        assert!(tasks_empty_text().contains("导入") && tasks_empty_text().contains("重建索引"));
+    }
 
     #[core::prelude::v1::test]
     fn status_items_format() {
