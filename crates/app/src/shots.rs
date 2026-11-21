@@ -178,6 +178,9 @@ pub fn run(window: AnyWindowHandle, wb: Entity<Workbench>, dir: String, cx: &mut
         wait(300).await;
         let _ = cx.update_window(window, |_, window, cx| wb.update(cx, |w, cx| w.open_sessions(window, cx)));
         wait(1200).await;
+        // 选中消息最多的会话：消息区应自动滚到最新一条（第 40 条）
+        let _ = cx.update_window(window, |_, _, cx| wb.update(cx, |w, cx| { w.session_select("长对话"); cx.notify(); }));
+        wait(1500).await;
         shot("05-sessions", cx);
         let _ = cx.update_window(window, |_, window, cx| wb.update(cx, |w, cx| w.open_memory(window, cx)));
         wait(1200).await;

@@ -19,8 +19,28 @@ pub const ROLES: [&str; 4] = ["user", "assistant", "system", "tool"];
 #[derive(Clone)]
 pub struct SessItem {
     pub id: String,
+    /// ISO 创建时间，旧数据可能没有
+    pub created: String,
     pub messages: u64,
     pub commits: u64,
+}
+
+/// 解析 sessions.list，按创建时间从新到旧排（缺时间的排最后）。
+/// 会话 id 是随机的 s_<hex>，按 id 排序没有意义
+pub fn parse_session_list(v: &Value) -> Vec<SessItem> {
+    let mut list: Vec<SessItem> = v
+        .as_array()
+        .map(|a| a.iter().map(|x| SessItem { id: jstr(x, "session_id"), created: jstr(x, "created_at"), messages: ju64(x, "message_count"), commits: ju64(x, "commit_count") }).collect())
+        .unwrap_or_default();
+    // ISO 时间字符串可直接按字典序比较；空串（没有时间）最小，倒序后在最后
+    list.sort_by(|a, b| b.created.cmp(&a.created));
+    list
+}
+
+/// 列表项的第二行：创建时间（月-日 时:分，左栏只有 250px，带年份会把后面的计数挤掉）· 消息数 · 归档次数
+pub fn session_subtitle(it: &SessItem) -> String {
+    let counts = format!("{} 条消息 · 归档 {} 次", it.messages, it.commits);
+    if it.created.is_empty() { counts } else { format!("{} · {counts}", fmt_time(&it.created).chars().skip(5).take(11).collect::<String>()) }
 }
 
 pub struct SessionTab {
@@ -29,6 +49,8 @@ pub struct SessionTab {
     pub detail: Option<Value>,
     pub role: usize,
     pub input: Entity<EditorState>,
+    /// 消息区的滚动句柄：打开会话 / 添加消息后滚到最新一条
+    pub msgs_scroll: ScrollHandle,
     pub commit: Option<(bool, String)>,
     pub err: Option<String>,
 }
@@ -73,7 +95,7 @@ impl Workbench {
             self.active = ix;
         } else {
             let input = cx.new(|cx| EditorState::new(window, cx).soft_wrap(true).placeholder("消息内容"));
-            self.push_tab(TabKind::Session(SessionTab { list: vec![], selected: None, detail: None, role: 0, input, commit: None, err: None }));
+            self.push_tab(TabKind::Session(SessionTab { list: vec![], selected: None, detail: None, role: 0, input, msgs_scroll: ScrollHandle::new(), commit: None, err: None }));
             self.backend.call(Tag::SessList, "sessions.list", json!({}));
         }
         cx.notify();
@@ -96,8 +118,7 @@ impl Workbench {
                 if let Some(s) = self.sessions_mut() {
                     match res {
                         Ok(v) => {
-                            s.list = v.as_array().map(|a| a.iter().map(|x| SessItem { id: jstr(x, "session_id"), messages: ju64(x, "message_count"), commits: ju64(x, "commit_count") }).collect()).unwrap_or_default();
-                            s.list.reverse();
+                            s.list = parse_session_list(&v);
                             s.err = None;
                             first = s.list.first().map(|x| x.id.clone());
                             if s.selected.as_ref().is_some_and(|sel| !s.list.iter().any(|x| &x.id == sel)) {
@@ -130,7 +151,10 @@ impl Workbench {
             Tag::SessGet(id) => {
                 if let Some(s) = self.sessions_mut().filter(|s| s.selected.as_deref() == Some(id.as_str())) {
                     match res {
-                        Ok(v) => s.detail = Some(v),
+                        Ok(v) => {
+                            s.detail = Some(v);
+                            s.msgs_scroll.scroll_to_bottom();
+                        }
                         Err(e) => s.err = Some(e),
                     }
                 }
@@ -196,7 +220,7 @@ impl Workbench {
     pub fn render_sessions(&mut self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let TabKind::Session(s) = &self.tabs[ix].kind else { return div().into_any_element() };
-        let (list, selected, detail, role, input, commit, err) = (s.list.clone(), s.selected.clone(), s.detail.clone(), s.role, s.input.clone(), s.commit.clone(), s.err.clone());
+        let (list, selected, detail, role, input, commit, err, msgs_scroll) = (s.list.clone(), s.selected.clone(), s.detail.clone(), s.role, s.input.clone(), s.commit.clone(), s.err.clone(), s.msgs_scroll.clone());
         let committing = selected.as_ref().is_some_and(|id| self.watches.iter().any(|w| &w.session == id));
 
         let left = v_flex()
@@ -244,7 +268,7 @@ impl Workbench {
                                 .flex_1()
                                 .min_w_0()
                                 .child(div().truncate().text_sm().font_family(theme.mono_font_family.clone()).child(it.id.clone()))
-                                .child(div().text_xs().text_color(theme.muted_foreground).child(format!("{} 条消息 · 提交 {} 次", it.messages, it.commits))),
+                                .child(div().truncate().text_xs().text_color(theme.muted_foreground).child(session_subtitle(&it))),
                         )
                         .child(div().invisible().group_hover(group, |s| s.visible()).child(Button::new(("sess-del", i)).icon(IconName::Trash).ghost().xsmall().tooltip("删除会话").on_click(cx.listener(move |this, _, _, cx| {
                             this.modal = Modal::Confirm { text: format!("确定删除会话 {id_del} ？消息和归档都会被删除。"), action: Confirm::DelSession(id_del.clone()) };
@@ -285,10 +309,10 @@ impl Workbench {
                             .border_b_1()
                             .border_color(theme.border)
                             .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).font_family(theme.mono_font_family.clone()).child(id))
-                            .child(div().flex_1().truncate().text_xs().text_color(theme.muted_foreground).child(format!("{} · {} 条消息 · 已提交 {} 次", fmt_time(&jstr(d, "created_at")), msgs.len(), ju64(d, "commit_count")))),
+                            .child(div().flex_1().truncate().text_xs().text_color(theme.muted_foreground).child(format!("{} · {} 条消息 · 已归档 {} 次", fmt_time(&jstr(d, "created_at")), msgs.len(), ju64(d, "commit_count")))),
                     )
                     .child(
-                        v_flex().id("sess-msgs").flex_1().min_h_0().overflow_y_scroll().p_3().gap_2().children(if msgs.is_empty() {
+                        v_flex().id("sess-msgs").flex_1().min_h_0().overflow_y_scroll().track_scroll(&msgs_scroll).p_3().gap_2().children(if msgs.is_empty() {
                             vec![div().text_sm().text_color(theme.muted_foreground).child("暂无消息（提交后消息会归档并清空）").into_any_element()]
                         } else {
                             msgs.iter()
@@ -352,7 +376,7 @@ impl Workbench {
                                         let role = ROLES[s.role];
                                         this.backend.call(Tag::SessAdd(id_add.clone()), "sessions.add_message", json!({"session_id": id_add, "role": role, "content": text}));
                                     })))
-                                    .child(Button::new("sess-commit").small().primary().icon(IconName::Check).label(if committing { "提交中" } else { "commit" }).disabled(committing).on_click(cx.listener(move |this, _, _, cx| {
+                                    .child(Button::new("sess-commit").small().primary().icon(IconName::Check).label(if committing { "归档中" } else { "提交归档" }).tooltip("把当前消息归档并清空，同时提取长期记忆").disabled(committing || msgs.is_empty()).on_click(cx.listener(move |this, _, _, cx| {
                                         this.backend.call(Tag::SessCommit(id_commit.clone()), "sessions.commit", json!({"session_id": id_commit, "wait": false}));
                                         if let Some(s) = this.sessions_mut() {
                                             s.commit = Some((false, "提交中…".into()));
@@ -378,6 +402,31 @@ mod tests {
         let m = json!({"role": "user", "parts": [{"type": "text", "text": "你好"}, {"type": "context", "uri": "x"}, {"type": "text", "text": "世界"}]});
         assert_eq!(message_text(&m), "你好\n[context]\n世界");
         assert_eq!(message_text(&json!({"content": "纯文本"})), "纯文本");
+    }
+
+    // 为什么单独测：会话 id 是随机的 s_<hex>，列表要靠时间排序和显示才分得清。
+    // 错了在界面上表现为：新建的会话不在最上面、一堆随机 id 看不出哪个是刚才的对话。
+    #[core::prelude::v1::test]
+    fn session_list_is_newest_first_with_creation_time() {
+        let v = json!([
+            {"session_id": "s_aaa", "created_at": "2026-11-20T08:00:00Z", "message_count": 3, "commit_count": 1},
+            {"session_id": "s_zzz", "created_at": "2026-11-21T09:30:00Z", "message_count": 0, "commit_count": 0},
+            {"session_id": "s_mmm", "created_at": "2026-11-21T07:15:00Z", "message_count": 5, "commit_count": 2},
+            {"session_id": "s_old", "message_count": 1, "commit_count": 0}
+        ]);
+        let l = parse_session_list(&v);
+        assert_eq!(l.iter().map(|x| x.id.as_str()).collect::<Vec<_>>(), ["s_zzz", "s_mmm", "s_aaa", "s_old"], "按创建时间从新到旧；缺时间的排最后");
+        assert_eq!(l[0].created, "2026-11-21T09:30:00Z");
+        assert_eq!((l[2].messages, l[2].commits), (3, 1));
+        assert!(parse_session_list(&json!({})).is_empty(), "返回值不是数组时不崩");
+    }
+
+    #[core::prelude::v1::test]
+    fn session_subtitle_shows_time_and_counts() {
+        let it = SessItem { id: "s_x".into(), created: "2026-11-21T09:30:00Z".into(), messages: 3, commits: 1 };
+        assert_eq!(session_subtitle(&it), "11-21 09:30 · 3 条消息 · 归档 1 次");
+        let it = SessItem { id: "s_x".into(), created: String::new(), messages: 0, commits: 0 };
+        assert_eq!(session_subtitle(&it), "0 条消息 · 归档 0 次", "没有创建时间时不显示时间");
     }
 
     #[core::prelude::v1::test]
