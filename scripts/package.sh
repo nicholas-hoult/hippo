@@ -11,7 +11,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 T=target-release/release
 VER=$(grep -m1 '^version' Cargo.toml | sed 's/.*"\(.*\)"/\1/')
-for b in hippo-app hippo hippo-server; do [ -x "$T/$b" ] || { echo "缺少 $T/$b，请先 release 构建"; exit 1; }; done
+for b in hippo-app hippo hippo-server; do [ -x "$T/$b" ] || { echo "缺少 $T/${b}，请先 release 构建"; exit 1; }; done
 
 rm -rf dist && mkdir -p dist/Hippo.app/Contents/{MacOS,Resources} dist/bin
 cp "$T/hippo-app" dist/Hippo.app/Contents/MacOS/hippo-app
