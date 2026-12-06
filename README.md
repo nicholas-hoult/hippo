@@ -10,6 +10,24 @@
 hippo 来自做 UBot（自托管的个人 AI Bot 平台）底层时的一个需要：Bot 要有地方存放知识、记忆和技能，并且能按目录一层层找下去，而不是把所有内容一次塞进提示词。
 它做成了独立的项目，命令行、HTTP 服务和桌面客户端都可以单独使用。
 
+## 界面
+
+桌面客户端（GPUI）内嵌内核，直接读写本地数据目录。
+
+![概览：hippo:// 目录树、文件 / 目录 / 向量 / 记忆数量与四个入口](screenshots/overview.jpg)
+
+**检索**：支持递归检索（find）、会话感知（search）、正文匹配（grep）、路径匹配（glob）；每条结果带分数、层级（L0 / L1 / L2）和匹配原因。
+
+![检索：「怎么部署」命中三条资源，标出分数、层级与匹配原因](screenshots/search.jpg)
+
+**记忆**：按用户记忆（profile / preferences / entities / events）和智能体记忆（cases / patterns）分类；提交会话后，长期记忆写到这里。
+
+![记忆：用户记忆与智能体记忆的分类，以及记忆提取预览](screenshots/memory.jpg)
+
+**状态**：索引、后台任务、`.hippack` 导出与导入、配置（api_key 已遮罩）。
+
+![状态：概览数字、导出 / 导入 .hippack、配置](screenshots/status.jpg)
+
 ## 组成
 
 | crate | 说明 |
